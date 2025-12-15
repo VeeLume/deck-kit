@@ -2,7 +2,8 @@
 use crate::{
     context::Context,
     events::{AdapterControl, AdapterTarget, ErasedTopic},
-    sd_protocol::{DeviceInfo, Outgoing, StreamDeckEvent},
+    incoming::{DeviceInfo, IncomingEvent},
+    outgoing::OutgoingEvent,
 };
 use std::sync::Arc;
 
@@ -11,7 +12,7 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub enum HookEvent<'a> {
     // SD lifecycle/raw
-    Incoming(&'a StreamDeckEvent),
+    Incoming(&'a IncomingEvent),
     ApplicationDidLaunch(&'a str),
     ApplicationDidTerminate(&'a str),
     DeviceDidConnect(&'a str, &'a DeviceInfo),
@@ -21,7 +22,7 @@ pub enum HookEvent<'a> {
     DidReceiveGlobalSettings(&'a serde_json::Map<String, serde_json::Value>),
 
     // Runtime mirrors
-    Outgoing(&'a Outgoing),
+    Outgoing(&'a OutgoingEvent),
     ActionNotify(&'a ErasedTopic),
     AdapterNotify(&'a AdapterTarget, &'a ErasedTopic),
     AdapterControl(&'a AdapterControl),
@@ -69,11 +70,11 @@ impl AppHooks {
 
     // Optional: small sugar if you like names
     #[inline]
-    pub fn fire_incoming(&self, cx: &Context, e: &StreamDeckEvent) {
+    pub fn fire_incoming(&self, cx: &Context, e: &IncomingEvent) {
         self.fire(cx, &HookEvent::Incoming(e));
     }
     #[inline]
-    pub fn fire_outgoing(&self, cx: &Context, m: &Outgoing) {
+    pub fn fire_outgoing(&self, cx: &Context, m: &OutgoingEvent) {
         self.fire(cx, &HookEvent::Outgoing(m));
     }
     #[inline]

@@ -4,7 +4,8 @@ use std::sync::Arc;
 use crate::{
     context::Context,
     events::ErasedTopic,
-    sd_protocol::{StreamDeckEvent, views::*},
+    sd_protocol::incoming::*,
+    sdpi::{self, DataSourceRequest},
 };
 
 pub type ActionId = String;
@@ -44,17 +45,46 @@ pub trait Action: Send + 'static {
     ) {
     }
     fn did_receive_settings(&mut self, _cx: &Context, _ev: &DidReceiveSettings) {}
+
+    fn did_receive_resources(&mut self, _cx: &Context, _ev: &DidReceiveResources) {}
+    fn did_receive_secrets(&mut self, _cx: &Context, _ev: &DidReceiveSecrets) {}
+
     fn did_receive_property_inspector_message(
         &mut self,
         _cx: &Context,
         _ev: &DidReceivePropertyInspectorMessage,
+        _is_sdpi: bool,
     ) {
     }
 
-    fn on_global_event(&mut self, _cx: &Context, _ev: &StreamDeckEvent) {}
+    /// Called when the property inspector message looks like an sdpi-components
+    /// datasource request (see `sdpi::DataSourceRequest`).
+    fn did_receive_sdpi_request(&mut self, _cx: &Context, _req: &DataSourceRequest<'_>) {}
+
+    fn on_global_event(&mut self, _cx: &Context, _ev: &IncomingEvent) {}
 
     /// Typed broadcasts from your runtime.
     fn on_notify(&mut self, _cx: &Context, _ctx_id: &str, _event: &ErasedTopic) {}
+}
+
+/// Internal helper used by the runtime to fan out PI messages.
+///
+/// It always calls the raw `did_receive_property_inspector_message` hook,
+/// and additionally calls `did_receive_sdpi_request` when the payload looks
+/// like an sdpi-components datasource request.
+pub(crate) fn did_receive_property_inspector_message_raw(
+    action: &mut dyn Action,
+    cx: &Context,
+    ev: &DidReceivePropertyInspectorMessage,
+) {
+    let sdpi_request = sdpi::DataSourceRequest::from_pi_message(ev);
+    // First, forward the raw view.
+    action.did_receive_property_inspector_message(cx, ev, sdpi_request.is_some());
+
+    // Then, if this matches the sdpi datasource shape, forward the typed view.
+    if let Some(req) = sdpi_request {
+        action.did_receive_sdpi_request(cx, &req);
+    }
 }
 
 /// Compile-time helper (NOT a supertrait) for type-safe targeting and factories.

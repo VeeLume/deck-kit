@@ -1,7 +1,4 @@
-use crate::{
-    adapters::StartPolicy,
-    sd_protocol::{Outgoing, StreamDeckEvent},
-};
+use crate::{adapters::StartPolicy, incoming::IncomingEvent, outgoing::OutgoingEvent};
 use std::{any::Any, marker::PhantomData, sync::Arc};
 
 #[non_exhaustive]
@@ -115,8 +112,8 @@ impl std::fmt::Debug for ErasedTopic {
 }
 
 pub(crate) enum RuntimeMsg {
-    Outgoing(Outgoing),
-    Incoming(StreamDeckEvent),
+    Outgoing(OutgoingEvent),
+    Incoming(IncomingEvent),
     Publish(Arc<ErasedTopic>),
     ActionNotify {
         target: ActionTarget,

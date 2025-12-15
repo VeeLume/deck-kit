@@ -13,16 +13,17 @@ use crate::{
     bus::Emitter,
     events::{AdapterControl, AdapterTarget, RuntimeMsg},
     hooks::AppHooks,
+    incoming::IncomingEvent,
     launch::LaunchArgs,
     plugin::Plugin,
-    sd_protocol::{self, SdClient, StreamDeckEvent, parse_incoming_owned, serialize_outgoing},
+    sd_protocol::{self, SdClient},
 };
 use crossbeam_channel::{select, unbounded};
 use tracing::{debug, error, info, trace, warn};
 use websocket::{ClientBuilder, OwnedMessage};
 
 fn drain_outgoing(
-    outq: &mut VecDeque<sd_protocol::Outgoing>,
+    outq: &mut VecDeque<sd_protocol::outgoing::OutgoingEvent>,
     writer: &Arc<Mutex<websocket::sender::Writer<std::net::TcpStream>>>,
 ) {
     const DRAIN_PER_TICK: usize = 8;
@@ -30,7 +31,7 @@ fn drain_outgoing(
         let Some(msg) = outq.pop_front() else {
             break;
         };
-        match serialize_outgoing(&msg) {
+        match serde_json::to_string(&msg) {
             Ok(text) => {
                 if let Ok(mut w) = writer.lock() {
                     if let Err(e) = w.send_message(&OwnedMessage::Text(text)) {
@@ -114,11 +115,8 @@ fn run_inner(plugin: Plugin, args: LaunchArgs, url: &str) -> anyhow::Result<()> 
                 for incoming in reader.incoming_messages() {
                     match incoming {
                         Ok(OwnedMessage::Text(text)) => {
-                            let parsed = serde_json::from_str::<
-                                serde_json::Map<String, serde_json::Value>,
-                            >(&text)
-                            .map_err(|e| format!("json parse error: {e}"))
-                            .and_then(parse_incoming_owned);
+                            let parsed: Result<sd_protocol::incoming::IncomingEvent, _> =
+                                serde_json::from_str(&text);
 
                             match parsed {
                                 Ok(ev) => {
@@ -175,7 +173,7 @@ fn run_inner(plugin: Plugin, args: LaunchArgs, url: &str) -> anyhow::Result<()> 
     let mut mgr: ActionManager = ActionManager::new(plugin.actions().clone());
 
     // ---------- tiny burst buffer for outgoing ----------
-    let mut outq: VecDeque<sd_protocol::Outgoing> = VecDeque::new();
+    let mut outq: VecDeque<sd_protocol::outgoing::OutgoingEvent> = VecDeque::new();
 
     // ---------- main loop ----------
     use RuntimeMsg::*;
@@ -189,29 +187,29 @@ fn run_inner(plugin: Plugin, args: LaunchArgs, url: &str) -> anyhow::Result<()> 
 
                         // fire hooks and adapters
                         match &ev {
-                            StreamDeckEvent::ApplicationDidLaunch { application } => {
+                            IncomingEvent::ApplicationDidLaunch { payload } => {
                                 adapter_mgr.on_application_did_launch(&cx);
-                                hooks.fire_application_did_launch(&cx, application);
+                                hooks.fire_application_did_launch(&cx, &payload.application);
                             }
-                            StreamDeckEvent::ApplicationDidTerminate { application } => {
+                            IncomingEvent::ApplicationDidTerminate { payload } => {
                                 adapter_mgr.on_application_did_terminate();
-                                hooks.fire_application_did_terminate(&cx, application);
+                                hooks.fire_application_did_terminate(&cx, &payload.application);
                             }
-                            StreamDeckEvent::DeviceDidConnect { device, device_info } => {
+                            IncomingEvent::DeviceDidConnect { device, device_info } => {
                                 hooks.fire_device_did_connect(&cx, device, device_info);
                             }
-                            StreamDeckEvent::DeviceDidDisconnect { device } => {
-                                hooks.fire_device_did_disconnect(&cx, device);
+                            IncomingEvent::DeviceDidDisconnect { device } => {
+                                hooks.fire_device_did_disconnect(&cx, &device);
                             }
-                            StreamDeckEvent::DeviceDidChange { device, device_info } => {
+                            IncomingEvent::DeviceDidChange { device, device_info } => {
                                 hooks.fire_device_did_change(&cx, device, device_info);
                             }
-                            StreamDeckEvent::DidReceiveDeepLink { url } => {
-                                hooks.fire_did_receive_deep_link(&cx, url);
+                            IncomingEvent::DidReceiveDeepLink { payload } => {
+                                hooks.fire_did_receive_deep_link(&cx, &payload.url);
                             }
-                            StreamDeckEvent::DidReceiveGlobalSettings { settings } => {
-                                cx.globals().hydrate_from_sd(settings.clone());
-                                hooks.fire_did_receive_global_settings(&cx, settings);
+                            IncomingEvent::DidReceiveGlobalSettings { payload, .. } => {
+                                cx.globals().hydrate_from_sd(payload.settings.clone());
+                                hooks.fire_did_receive_global_settings(&cx, &payload.settings);
                             }
                             _ => {}
                         }

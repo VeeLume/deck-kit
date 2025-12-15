@@ -6,7 +6,7 @@ use crate::{
     context::Context,
     events::{ActionTarget, ErasedTopic},
     plugin::Plugin,
-    sd_protocol::{StreamDeckEvent, views},
+    sd_protocol::incoming::{IncomingEvent, views},
 };
 
 pub(crate) struct ActionManager {
@@ -133,302 +133,111 @@ impl ActionManager {
     }
 }
 
-pub(crate) fn dispatch(
-    mgr: &mut ActionManager,
-    cx: &Context,
-    _plugin: &Plugin,
-    ev: StreamDeckEvent,
-) {
-    use StreamDeckEvent::*;
-
+pub(crate) fn dispatch(mgr: &mut ActionManager, cx: &Context, _plugin: &Plugin, ev: IncomingEvent) {
     match &ev {
-        WillAppear {
-            action,
-            context,
-            device,
-            settings,
-            controller,
-            is_in_multi_action,
-            state,
-            coordinates,
-        } => {
-            let v = views::WillAppear {
-                action,
-                context,
-                device,
-                settings,
-                controller,
-                is_in_multi_action,
-                state,
-                coordinates,
-            };
-            if let Some(a) = mgr.ensure_ready(cx, action, context) {
+        IncomingEvent::WillAppear { .. } => {
+            let v = views::WillAppear::into_view(&ev).unwrap();
+            if let Some(a) = mgr.ensure_ready(cx, v.action, v.context) {
                 a.will_appear(cx, &v);
             }
         }
 
-        WillDisappear {
-            action,
-            context,
-            device,
-            settings,
-            controller,
-            is_in_multi_action,
-            state,
-            coordinates,
-        } => {
-            let v = views::WillDisappear {
-                action,
-                context,
-                device,
-                settings,
-                controller,
-                is_in_multi_action,
-                state,
-                coordinates,
-            };
-            if let Some(a) = mgr.get_or_make_for_teardown(action, context) {
+        IncomingEvent::WillDisappear { .. } => {
+            let v = views::WillDisappear::into_view(&ev).unwrap();
+            if let Some(a) = mgr.get_or_make_for_teardown(v.action, v.context) {
                 a.will_disappear(cx, &v);
             }
-            mgr.remove(cx, action, context);
+            mgr.remove(cx, v.action, v.context);
         }
 
-        KeyDown {
-            action,
-            context,
-            device,
-            settings,
-            controller,
-            is_in_multi_action,
-            state,
-            coordinates,
-        } => {
-            let v = views::KeyDown {
-                action,
-                context,
-                device,
-                settings,
-                controller,
-                is_in_multi_action,
-                state,
-                coordinates,
-            };
-            if let Some(a) = mgr.ensure_ready(cx, action, context) {
+        IncomingEvent::KeyDown { .. } => {
+            let v = views::KeyDown::into_view(&ev).unwrap();
+            if let Some(a) = mgr.ensure_ready(cx, v.action, v.context) {
                 a.key_down(cx, &v);
             }
         }
 
-        KeyUp {
-            action,
-            context,
-            device,
-            settings,
-            controller,
-            is_in_multi_action,
-            state,
-            coordinates,
-        } => {
-            let v = views::KeyUp {
-                action,
-                context,
-                device,
-                settings,
-                controller,
-                is_in_multi_action,
-                state,
-                coordinates,
-            };
-            if let Some(a) = mgr.ensure_ready(cx, action, context) {
+        IncomingEvent::KeyUp { .. } => {
+            let v = views::KeyUp::into_view(&ev).unwrap();
+            if let Some(a) = mgr.ensure_ready(cx, v.action, v.context) {
                 a.key_up(cx, &v);
             }
         }
 
-        DialDown {
-            action,
-            context,
-            device,
-            settings,
-            controller,
-            coordinates,
-        } => {
-            let v = views::DialDown {
-                action,
-                context,
-                device,
-                settings,
-                controller,
-                coordinates,
-            };
-            if let Some(a) = mgr.ensure_ready(cx, action, context) {
+        IncomingEvent::DialDown { .. } => {
+            let v = views::DialDown::into_view(&ev).unwrap();
+            if let Some(a) = mgr.ensure_ready(cx, v.action, v.context) {
                 a.dial_down(cx, &v);
             }
         }
 
-        DialUp {
-            action,
-            context,
-            device,
-            settings,
-            controller,
-            coordinates,
-        } => {
-            let v = views::DialUp {
-                action,
-                context,
-                device,
-                settings,
-                controller,
-                coordinates,
-            };
-            if let Some(a) = mgr.ensure_ready(cx, action, context) {
+        IncomingEvent::DialUp { .. } => {
+            let v = views::DialUp::into_view(&ev).unwrap();
+            if let Some(a) = mgr.ensure_ready(cx, v.action, v.context) {
                 a.dial_up(cx, &v);
             }
         }
 
-        DialRotate {
-            action,
-            context,
-            device,
-            settings,
-            controller,
-            coordinates,
-            pressed,
-            ticks,
-        } => {
-            let v = views::DialRotate {
-                action,
-                context,
-                device,
-                settings,
-                controller,
-                coordinates,
-                pressed,
-                ticks,
-            };
-            if let Some(a) = mgr.ensure_ready(cx, action, context) {
+        IncomingEvent::DialRotate { .. } => {
+            let v = views::DialRotate::into_view(&ev).unwrap();
+            if let Some(a) = mgr.ensure_ready(cx, v.action, v.context) {
                 a.dial_rotate(cx, &v);
             }
         }
 
-        TouchTap {
-            action,
-            context,
-            device,
-            settings,
-            controller,
-            coordinates,
-            hold,
-            tap_pos,
-        } => {
-            let v = views::TouchTap {
-                action,
-                context,
-                device,
-                settings,
-                controller,
-                coordinates,
-                hold,
-                tap_pos,
-            };
-            if let Some(a) = mgr.ensure_ready(cx, action, context) {
+        IncomingEvent::TouchTap { .. } => {
+            let v = views::TouchTap::into_view(&ev).unwrap();
+            if let Some(a) = mgr.ensure_ready(cx, v.action, v.context) {
                 a.touch_tap(cx, &v);
             }
         }
 
-        TitleParametersDidChange {
-            action,
-            context,
-            device,
-            settings,
-            controller,
-            coordinates,
-            state,
-            title,
-            title_parameters,
-        } => {
-            let v = views::TitleParametersDidChange {
-                action,
-                context,
-                device,
-                settings,
-                controller,
-                coordinates,
-                state,
-                title,
-                title_parameters,
-            };
-            if let Some(a) = mgr.ensure_ready(cx, action, context) {
+        IncomingEvent::TitleParametersDidChange { .. } => {
+            let v = views::TitleParametersDidChange::into_view(&ev).unwrap();
+            if let Some(a) = mgr.ensure_ready(cx, v.action, v.context) {
                 a.title_parameters_did_change(cx, &v);
             }
         }
 
-        PropertyInspectorDidAppear {
-            action,
-            context,
-            device,
-        } => {
-            let v = views::PropertyInspectorDidAppear {
-                action,
-                context,
-                device,
-            };
-            if let Some(a) = mgr.ensure_ready(cx, action, context) {
+        IncomingEvent::PropertyInspectorDidAppear { .. } => {
+            let v = views::PropertyInspectorDidAppear::into_view(&ev).unwrap();
+            if let Some(a) = mgr.ensure_ready(cx, v.action, v.context) {
                 a.property_inspector_did_appear(cx, &v);
             }
         }
 
-        PropertyInspectorDidDisappear {
-            action,
-            context,
-            device,
-        } => {
-            let v = views::PropertyInspectorDidDisappear {
-                action,
-                context,
-                device,
-            };
-            if let Some(a) = mgr.ensure_ready(cx, action, context) {
+        IncomingEvent::PropertyInspectorDidDisappear { .. } => {
+            let v = views::PropertyInspectorDidDisappear::into_view(&ev).unwrap();
+            if let Some(a) = mgr.ensure_ready(cx, v.action, v.context) {
                 a.property_inspector_did_disappear(cx, &v);
             }
         }
 
-        DidReceiveSettings {
-            action,
-            context,
-            device,
-            settings,
-            controller,
-            is_in_multi_action,
-            state,
-            coordinates,
-        } => {
-            let v = views::DidReceiveSettings {
-                action,
-                context,
-                device,
-                settings,
-                controller,
-                is_in_multi_action,
-                state,
-                coordinates,
-            };
-            if let Some(a) = mgr.ensure_ready(cx, action, context) {
+        IncomingEvent::DidReceiveSettings { .. } => {
+            let v = views::DidReceiveSettings::into_view(&ev).unwrap();
+            if let Some(a) = mgr.ensure_ready(cx, v.action, v.context) {
                 a.did_receive_settings(cx, &v);
             }
         }
 
-        DidReceivePropertyInspectorMessage {
-            action,
-            context,
-            payload,
-        } => {
-            let v = views::DidReceivePropertyInspectorMessage {
-                action,
-                context,
-                payload,
-            };
-            if let Some(a) = mgr.ensure_ready(cx, action, context) {
-                a.did_receive_property_inspector_message(cx, &v);
+        IncomingEvent::DidReceiveResources { .. } => {
+            let v = views::DidReceiveResources::into_view(&ev).unwrap();
+            if let Some(a) = mgr.ensure_ready(cx, v.action, v.context) {
+                a.did_receive_resources(cx, &v);
+            }
+        }
+
+        IncomingEvent::DidReceiveSecrets { .. } => {
+            let v = views::DidReceiveSecrets::into_view(&ev).unwrap();
+            for (_, a) in mgr.instances.iter_mut() {
+                a.did_receive_secrets(cx, &v);
+            }
+        }
+
+        IncomingEvent::DidReceivePropertyInspectorMessage { .. } => {
+            let v = views::DidReceivePropertyInspectorMessage::into_view(&ev).unwrap();
+            if let Some(a) = mgr.ensure_ready(cx, v.action, v.context) {
+                crate::actions::did_receive_property_inspector_message_raw(a.as_mut(), cx, &v);
             }
         }
 

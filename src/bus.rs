@@ -4,13 +4,13 @@ use std::sync::Arc;
 use crate::{
     adapters::StartPolicy,
     events::{ActionTarget, AdapterControl, AdapterTarget, ErasedTopic, RuntimeMsg, TopicId},
-    sd_protocol::Outgoing,
+    sd_protocol::outgoing::*,
 };
 
 /// Object-safe bus used everywhere.
 pub trait Bus: Send + Sync {
     // Stream Deck out
-    fn sd(&self, msg: Outgoing);
+    fn sd(&self, msg: OutgoingEvent);
 
     // Unified notifies (erased payload + target)
     fn action_notify(&self, target: ActionTarget, event: Arc<ErasedTopic>);
@@ -34,7 +34,7 @@ impl Emitter {
 }
 
 impl Bus for Emitter {
-    fn sd(&self, msg: Outgoing) {
+    fn sd(&self, msg: OutgoingEvent) {
         let _ = self.tx.send(RuntimeMsg::Outgoing(msg));
     }
 

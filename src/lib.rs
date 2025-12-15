@@ -13,7 +13,8 @@ mod launch;
 mod logger;
 mod plugin;
 mod runtime;
-mod sd_protocol; // maybe this one stays public if it has submodules users need
+pub mod sd_protocol;
+mod sdpi;
 
 // Public surface (root-level re-exports)
 pub use crate::actions::{Action, ActionFactory, ActionId, ActionStatic};
@@ -24,20 +25,14 @@ pub use crate::bus::{Bus, BusTyped};
 pub use crate::context::{Context, Extensions, GlobalSettings};
 pub use crate::events::{ActionTarget, AdapterControl, AdapterTarget, ErasedTopic, TopicId};
 pub use crate::hooks::{AppHooks, HookEvent, HookFn};
-pub use crate::input::dsl::{
-    chord, click, click_n, down, hold, sleep, sleep_ms, tap, tap_with_delay, up,
-};
-pub use crate::input::key::Key;
-pub use crate::input::types::{InputStep, MouseButton, Scan};
-pub use crate::input::{Executor, InputSynth};
 pub use crate::launch::run_plugin;
 pub use crate::launch::{LaunchArgError, LaunchArgs, parse_from, parse_launch_args};
 pub use crate::logger::{init, init_with};
 pub use crate::plugin::Plugin;
 pub use crate::runtime::run_with_defaults;
-pub use crate::sd_protocol::{
-    Coordinates, DeviceInfo, SdClient, SdState, SetImagePayload, SetTitlePayload, Size,
-    StreamDeckEvent, Target, TitleParameters, TriggerPayload,
+pub use crate::sd_protocol::{SdClient, incoming, outgoing};
+pub use crate::sdpi::{
+    DataSourceGroup, DataSourceItem, DataSourceRequest, DataSourceResult, DataSourceResultItem,
 };
 
 pub mod prelude {
@@ -49,17 +44,14 @@ pub mod prelude {
     pub use crate::context::{Context, Extensions, GlobalSettings};
     pub use crate::events::{ErasedTopic, TopicId};
     pub use crate::hooks::{AppHooks, HookEvent};
-    pub use crate::input::InputSynth;
-    pub use crate::input::dsl::{
-        chord, click, click_n, down, hold, sleep, sleep_ms, tap, tap_with_delay, up,
-    };
-    pub use crate::input::key::Key;
-    pub use crate::input::types::{InputStep, MouseButton, Scan};
     pub use crate::launch::run_plugin;
     pub use crate::launch::{LaunchArgError, parse_launch_args};
     pub use crate::logger::{init, init_with};
     pub use crate::plugin::Plugin;
     pub use crate::runtime::run_with_defaults;
-    pub use crate::sd_protocol::{SdClient, SdState, StreamDeckEvent, Target, views::*};
+    pub use crate::sd_protocol::{SdClient, incoming, outgoing};
+    pub use crate::sdpi::{
+        DataSourceGroup, DataSourceItem, DataSourceRequest, DataSourceResult, DataSourceResultItem,
+    };
     pub use crate::simple_action_factory;
 }

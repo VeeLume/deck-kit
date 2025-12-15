@@ -259,6 +259,11 @@ pub struct Context {
     bus: Arc<dyn crate::bus::Bus>,
 }
 
+#[derive(Clone)]
+pub struct Sdpi<'a> {
+    cx: &'a Context,
+}
+
 impl Context {
     pub fn new(
         sd: Arc<SdClient>,
@@ -298,6 +303,10 @@ impl Context {
     {
         self.exts.get::<T>()
     }
+
+    pub fn sdpi(&self) -> Sdpi<'_> {
+        Sdpi { cx: self }
+    }
 }
 
 impl std::fmt::Debug for Context {
@@ -305,5 +314,29 @@ impl std::fmt::Debug for Context {
         f.debug_struct("Context")
             .field("plugin_uuid", &self.plugin_uuid)
             .finish()
+    }
+}
+
+impl<'a> Sdpi<'a> {
+    /// Reply to an sdpi-components datasource request.
+    ///
+    /// Example:
+    /// cx.sdpi().reply(req, [
+    ///     DataSourceResultItem::Item(DataSourceItem {
+    ///         disabled: None,
+    ///         label: Some("Red".into()),
+    ///         value: "#ff0000".into(),
+    ///     }),
+    /// ]);
+    pub fn reply(
+        &self,
+        req: &crate::sdpi::DataSourceRequest<'_>,
+        items: impl IntoIterator<Item = crate::sdpi::DataSourceResultItem>,
+    ) {
+        let payload = crate::sdpi::build_response_payload(req.event, items.into_iter().collect());
+
+        self.cx
+            .sd()
+            .send_to_property_inspector(req.context, payload);
     }
 }
