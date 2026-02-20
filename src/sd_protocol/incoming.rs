@@ -9,21 +9,21 @@ pub(crate) mod incoming {
     use serde_json::{Map, Value};
 
     #[derive(Debug, Clone, Deserialize)]
-    #[serde(deny_unknown_fields)]
+    #[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
     pub struct Size {
         pub columns: i64,
         pub rows: i64,
     }
 
     #[derive(Debug, Clone, Deserialize, Copy)]
-    #[serde(deny_unknown_fields)]
+    #[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
     pub struct Coordinates {
         pub column: i64,
         pub row: i64,
     }
 
     #[derive(Debug, Clone, Deserialize)]
-    #[serde(deny_unknown_fields)]
+    #[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
     pub struct DeviceInfo {
         pub name: String,
         #[serde(rename = "type")]
@@ -33,7 +33,7 @@ pub(crate) mod incoming {
 
     #[derive(Debug, Clone, Deserialize)]
     #[serde(rename_all = "camelCase")]
-    #[serde(deny_unknown_fields)]
+    #[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
     pub enum TitleAlignment {
         Bottom,
         Middle,
@@ -42,7 +42,7 @@ pub(crate) mod incoming {
 
     #[derive(Debug, Clone, Deserialize)]
     #[serde(rename_all = "camelCase")]
-    #[serde(deny_unknown_fields)]
+    #[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
     pub struct TitleParameters {
         pub font_family: String,
         pub font_size: i64,
@@ -56,7 +56,7 @@ pub(crate) mod incoming {
     #[derive(Debug, Deserialize)]
     #[serde(tag = "event")]
     #[serde(rename_all = "camelCase")]
-    #[serde(deny_unknown_fields)]
+    #[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
     pub enum IncomingEvent {
         ApplicationDidLaunch {
             #[view(flatten)]
@@ -70,12 +70,14 @@ pub(crate) mod incoming {
 
         DeviceDidChange {
             device: String,
+            #[serde(rename = "deviceInfo")]
             #[view(flatten)]
             device_info: DeviceInfo,
         },
 
         DeviceDidConnect {
             device: String,
+            #[serde(rename = "deviceInfo")]
             #[view(flatten)]
             device_info: DeviceInfo,
         },
@@ -123,6 +125,7 @@ pub(crate) mod incoming {
         DidReceivePropertyInspectorMessage {
             action: String,
             context: String,
+            device: String,
             payload: Value,
         },
 
@@ -214,35 +217,35 @@ pub(crate) mod incoming {
 
     #[derive(Debug, Deserialize)]
     #[serde(rename_all = "camelCase")]
-    #[serde(deny_unknown_fields)]
+    #[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
     pub struct ApplicationPayload {
         pub application: String,
     }
 
     #[derive(Debug, Deserialize)]
     #[serde(rename_all = "camelCase")]
-    #[serde(deny_unknown_fields)]
+    #[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
     pub struct UrlPayload {
         pub url: String,
     }
 
     #[derive(Debug, Deserialize)]
     #[serde(rename_all = "camelCase")]
-    #[serde(deny_unknown_fields)]
+    #[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
     pub struct SettingsPayload {
         pub settings: Map<String, Value>,
     }
 
     #[derive(Debug, Deserialize)]
     #[serde(rename_all = "camelCase")]
-    #[serde(deny_unknown_fields)]
+    #[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
     pub struct SecretsPayload {
         pub secrets: Map<String, Value>,
     }
 
     #[derive(Debug, Deserialize)]
     #[serde(rename_all = "camelCase")]
-    #[serde(deny_unknown_fields)]
+    #[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
     pub struct DialDownPayload {
         pub controller: String,
         pub coordinates: Coordinates,
@@ -252,7 +255,7 @@ pub(crate) mod incoming {
 
     #[derive(Debug, Deserialize)]
     #[serde(rename_all = "camelCase")]
-    #[serde(deny_unknown_fields)]
+    #[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
     pub struct DialRotatePayload {
         pub controller: String,
         pub coordinates: Coordinates,
@@ -264,7 +267,7 @@ pub(crate) mod incoming {
 
     #[derive(Debug, Deserialize)]
     #[serde(rename_all = "camelCase")]
-    #[serde(deny_unknown_fields)]
+    #[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
     pub struct TouchTapPayload {
         pub controller: String,
         pub coordinates: Coordinates,
@@ -276,10 +279,11 @@ pub(crate) mod incoming {
 
     #[derive(Debug, Deserialize)]
     #[serde(rename_all = "camelCase")]
-    #[serde(deny_unknown_fields)]
+    #[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
     pub struct TitleParametersDidChangePayload {
         pub controller: String,
         pub coordinates: Coordinates,
+        pub is_in_multi_action: bool,
         pub resources: Map<String, Value>,
         pub settings: Map<String, Value>,
         pub state: Option<u8>,
@@ -289,7 +293,7 @@ pub(crate) mod incoming {
 
     #[derive(Debug, Deserialize)]
     #[serde(rename_all = "camelCase")]
-    #[serde(deny_unknown_fields)]
+    #[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
     pub struct ActionPayload {
         pub controller: String,
         pub coordinates: Option<Coordinates>,
@@ -301,7 +305,7 @@ pub(crate) mod incoming {
 
     #[derive(Debug, Deserialize)]
     #[serde(rename_all = "camelCase")]
-    #[serde(deny_unknown_fields)]
+    #[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
     pub struct KeyPayload {
         pub controller: String,
         pub coordinates: Option<Coordinates>,
