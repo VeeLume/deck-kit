@@ -94,6 +94,7 @@ pub fn ws_url(port: u16) -> String {
 /// your_crate::launch::run_plugin(build_plugin())?;
 /// ```
 pub fn run_plugin(plugin: crate::plugin::Plugin) -> anyhow::Result<()> {
+    tracing::info!("streamdeck-lib v{}", env!("CARGO_PKG_VERSION"));
     let args = parse_launch_args()?;
     crate::runtime::run_with_defaults(plugin, args)
 }
