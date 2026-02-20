@@ -309,9 +309,10 @@ pub(crate) mod incoming {
     pub struct KeyPayload {
         pub controller: String,
         pub coordinates: Option<Coordinates>,
+        pub is_in_multi_action: bool,
         pub resources: Map<String, Value>,
         pub settings: Map<String, Value>,
         pub state: Option<u8>,
-        pub user_desired_state: u8,
+        pub user_desired_state: Option<u8>,
     }
 }
