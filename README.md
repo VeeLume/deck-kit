@@ -135,7 +135,7 @@ impl Action for HelloAction {
 
 fn main() -> anyhow::Result<()> {
     // Initialize file-based logging (keeps last 4 runs)
-    let _guard = streamdeck_lib::logger::init(PLUGIN_ID);
+    let _guard = init(PLUGIN_ID);
 
     // Build and run the plugin
     let plugin = Plugin::new()
@@ -610,21 +610,21 @@ impl Action for MyAction {
 use streamdeck_lib::input::*;
 
 // Create executor (Windows SendInput)
-let executor = DefaultExecutor::new();
+let executor = DefaultInputExecutor::new();
 
 // Single key press
 executor.key_press(Key::A)?;
 executor.key_press(Key::Enter)?;
 
 // Key combinations
-let combo = InputCombo::new(Input::Key(Key::C))
-    .with_ctrl();
+let combo = InputCombo::new(Key::C)
+    .ctrl();
 executor.execute_combo(&combo)?;  // Ctrl+C
 
 // Complex combos
-let combo = InputCombo::new(Input::Key(Key::S))
-    .with_ctrl()
-    .with_shift();
+let combo = InputCombo::new(Key::S)
+    .ctrl()
+    .shift();
 executor.execute_combo(&combo)?;  // Ctrl+Shift+S
 
 // Mouse actions
@@ -639,22 +639,22 @@ executor.key_press(Key::B)?;
 executor.key_up(Key::LShift)?;
 
 // Parse from string (useful for user configs)
-let parser = DefaultParser::new();
-let combo = parser.parse("Ctrl+Alt+Delete")?;
+let parser = DefaultInputParser::new();
+let combo = parser.parse_combo("Ctrl+Alt+Delete")?;
 executor.execute_combo(&combo)?;
 ```
 
 ### Logging — File-based with Rotation
 ```rust
-use streamdeck_lib::logger;
+use streamdeck_lib::{init, init_with, run_plugin};
 
 fn main() -> anyhow::Result<()> {
     // Initialize logging (stores in %APPDATA%/<plugin_id>/)
     // Keeps last 4 log files by default
-    let _guard = logger::init("com.example.plugin");
+    let _guard = init("com.example.plugin");
 
     // Or customize
-    let _guard = logger::init_with(
+    let _guard = init_with(
         "com.example.plugin",
         "my-plugin",  // File prefix
         10,           // Keep last 10 runs
