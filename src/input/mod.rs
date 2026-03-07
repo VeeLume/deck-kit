@@ -1,21 +1,25 @@
 // input/mod.rs
-//! Input handling module for parsing, executing and serializing key/mouse inputs.
-//!
-//! This module provides:
-//! - Platform-agnostic key and mouse button types
-//! - Input combinations (combos) with modifiers
-//! - Traits for parsing, serializing, and executing inputs
-//! - Default implementations for common use cases
-//! - A default adapter for integrating with the event bus
+//! Input handling module — key/mouse input types, execution, and parsing.
 
 mod adapter;
+mod combo;
 mod executor;
+mod key;
+mod modifiers;
 mod parser;
-mod serializer;
-mod types;
 
-pub use adapter::*;
-pub use executor::*;
-pub use parser::*;
-pub use serializer::*;
-pub use types::*;
+#[cfg(target_os = "windows")]
+mod windows;
+
+pub use adapter::{
+    INPUT_EXECUTE, INPUT_EXECUTE_SEQUENCE, INPUT_EXECUTE_STRING, INPUT_TYPE_TEXT, InputAdapter,
+    InputBusExt, Sequence, TypeTextRequest,
+};
+pub use combo::{Action, InputCombo, MouseButton, ScrollDirection};
+pub use executor::{DefaultExecutor, ExecuteError, ExecuteResult, InputExecutor, RawInputExecutor};
+pub use key::Key;
+pub use modifiers::Modifiers;
+pub use parser::{DefaultInputParser, InputParser, ParseError};
+
+#[cfg(target_os = "windows")]
+pub use windows::key_from_vk;

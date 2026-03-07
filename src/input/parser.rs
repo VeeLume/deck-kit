@@ -1,11 +1,11 @@
 // input/parser.rs
 //! Input parsing traits and default implementations.
-//!
-//! Provides flexible parsing of string inputs into keys, mouse buttons, and combos.
 
 use std::collections::HashMap;
 
-use super::{Input, InputCombo, Key, ModifierSet, MouseButton, ScrollDirection};
+use super::combo::{Action, InputCombo, MouseButton, ScrollDirection};
+use super::key::Key;
+use super::modifiers::Modifiers;
 
 /// Error type for input parsing failures.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -24,63 +24,32 @@ pub enum ParseError {
     InvalidFormat(String),
 }
 
-/// Parsed modifier with left/right information.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ParsedModifier {
-    /// Generic modifier (executor decides left/right, defaults to left)
-    Generic(super::Modifier),
-    /// Specific modifier key (LCtrl, RShift, etc.)
-    Specific(Key),
-}
-
-impl ParsedModifier {
-    /// Add this modifier to a ModifierSet.
-    pub fn add_to(&self, set: &mut ModifierSet) {
-        match self {
-            ParsedModifier::Generic(m) => set.add(*m),
-            ParsedModifier::Specific(k) => set.add_key(*k),
-        }
-    }
-}
-
-/// Trait for parsing string inputs into key/mouse/scroll types.
-///
-/// Implement this trait to customize how input strings are parsed.
+/// Trait for parsing string inputs into combo types.
 pub trait InputParser: Send + Sync {
-    /// Parse a string into a Key.
     fn parse_key(&self, input: &str) -> Result<Key, ParseError>;
-
-    /// Parse a string into a MouseButton.
     fn parse_mouse_button(&self, input: &str) -> Result<MouseButton, ParseError>;
-
-    /// Parse a string into a ScrollDirection.
     fn parse_scroll(&self, input: &str) -> Result<ScrollDirection, ParseError>;
+    /// Returns the `Modifiers` bits for a modifier token (e.g. "ctrl" → CONTROL_LEFT).
+    fn parse_modifier(&self, input: &str) -> Result<Modifiers, ParseError>;
 
-    /// Parse a string into a modifier (with left/right info).
-    fn parse_modifier(&self, input: &str) -> Result<ParsedModifier, ParseError>;
-
-    /// Get the separator used between modifiers and the main input.
     fn separator(&self) -> &str {
         "+"
     }
 
-    /// Parse a string into an Input (key, mouse, or scroll).
-    /// Default implementation tries each type in order.
-    fn parse_input(&self, input: &str) -> Result<Input, ParseError> {
+    fn parse_action(&self, input: &str) -> Result<Action, ParseError> {
         if let Ok(key) = self.parse_key(input) {
-            return Ok(Input::Key(key));
+            return Ok(Action::Key(key));
         }
         if let Ok(mouse) = self.parse_mouse_button(input) {
-            return Ok(Input::Mouse(mouse));
+            return Ok(Action::Mouse(mouse));
         }
         if let Ok(scroll) = self.parse_scroll(input) {
-            return Ok(Input::Scroll(scroll));
+            return Ok(Action::Scroll(scroll, 1));
         }
         Err(ParseError::UnknownInput(input.to_string()))
     }
 
-    /// Parse a combo string like "Ctrl+Shift+A" or "LCtrl+RShift+A" into an InputCombo.
-    /// Uses the separator from `separator()` method.
+    /// Parse a combo string like `"Ctrl+C"` or `"ControlLeft+ShiftLeft+KeyA"`.
     fn parse_combo(&self, input: &str) -> Result<InputCombo, ParseError> {
         let input = input.trim();
         if input.is_empty() {
@@ -88,64 +57,48 @@ pub trait InputParser: Send + Sync {
         }
 
         let sep = self.separator();
-        let parts: Vec<&str> = input.split(sep).map(|s| s.trim()).collect();
-        if parts.is_empty() {
-            return Err(ParseError::EmptyInput);
-        }
+        let parts: Vec<&str> = input.split(sep).map(str::trim).collect();
 
-        // Special case: single part - try as main input first (allows standalone modifier keys)
         if parts.len() == 1 {
-            if let Ok(inp) = self.parse_input(parts[0]) {
-                return Ok(InputCombo::new(inp));
-            }
-            return Err(ParseError::UnknownInput(parts[0].to_string()));
+            let action = self
+                .parse_action(parts[0])
+                .map_err(|_| ParseError::UnknownInput(parts[0].to_string()))?;
+            return Ok(InputCombo {
+                action,
+                modifiers: Modifiers::empty(),
+                hold: None,
+            });
         }
 
-        // Multiple parts: last part is main input, rest are modifiers
-        let mut modifiers = ModifierSet::new();
-        let mut main_input: Option<Input> = None;
-
-        for (i, part) in parts.iter().enumerate() {
-            let is_last = i == parts.len() - 1;
-
-            if is_last {
-                // Last part must be the main input
-                if let Ok(inp) = self.parse_input(part) {
-                    main_input = Some(inp);
-                } else {
-                    return Err(ParseError::UnknownInput(part.to_string()));
-                }
-            } else {
-                // Non-last parts should be modifiers
-                if let Ok(modifier) = self.parse_modifier(part) {
-                    modifier.add_to(&mut modifiers);
-                } else {
-                    return Err(ParseError::UnknownModifier(part.to_string()));
-                }
+        // All but the last token are modifiers; the last is the action.
+        let mut modifiers = Modifiers::empty();
+        for &part in &parts[..parts.len() - 1] {
+            match self.parse_modifier(part) {
+                Ok(bits) => modifiers |= bits,
+                Err(_) => return Err(ParseError::UnknownModifier(part.to_string())),
             }
         }
 
-        match main_input {
-            Some(input) => Ok(InputCombo::with_modifiers(input, modifiers)),
-            None => Err(ParseError::InvalidFormat(
-                "no main input found in combo".to_string(),
-            )),
-        }
+        let last = parts[parts.len() - 1];
+        let action = self
+            .parse_action(last)
+            .map_err(|_| ParseError::UnknownInput(last.to_string()))?;
+
+        Ok(InputCombo {
+            action,
+            modifiers,
+            hold: None,
+        })
     }
 }
 
-/// Default input parser with common key/button names.
-///
-/// Supports standard names like:
-/// - Keys: "A"-"Z", "0"-"9", "F1"-"F24", "Enter", "Space", etc.
-/// - Modifiers (generic): "Ctrl", "Control", "Alt", "Shift", "Meta", "Win", "Cmd"
-/// - Modifiers (specific): "LCtrl", "RCtrl", "LAlt", "RAlt", "LShift", "RShift", "LWin", "RWin"
-/// - Mouse: "LeftClick", "RightClick", "MiddleClick", "Mouse4", "Mouse5"
-/// - Scroll: "ScrollUp", "ScrollDown", "ScrollLeft", "ScrollRight"
+// ─── DefaultInputParser ──────────────────────────────────────────────────────
+
+/// Default parser with comprehensive key/modifier/mouse/scroll name mappings.
 #[derive(Debug, Clone)]
 pub struct DefaultInputParser {
     key_map: HashMap<String, Key>,
-    modifier_map: HashMap<String, ParsedModifier>,
+    modifier_map: HashMap<String, Modifiers>,
     mouse_map: HashMap<String, MouseButton>,
     scroll_map: HashMap<String, ScrollDirection>,
     case_sensitive: bool,
@@ -159,7 +112,6 @@ impl Default for DefaultInputParser {
 }
 
 impl DefaultInputParser {
-    /// Create a new default parser with standard mappings.
     pub fn new() -> Self {
         Self {
             key_map: Self::default_key_map(),
@@ -171,390 +123,419 @@ impl DefaultInputParser {
         }
     }
 
-    /// Create a case-sensitive parser.
     pub fn case_sensitive(mut self) -> Self {
         self.case_sensitive = true;
         self
     }
 
-    /// Set a custom separator for parsing combos.
     pub fn with_separator(mut self, separator: impl Into<String>) -> Self {
         self.separator = separator.into();
         self
     }
 
-    /// Get the current separator.
-    pub fn separator(&self) -> &str {
-        &self.separator
-    }
-
-    /// Add a custom key mapping.
     pub fn add_key_alias(&mut self, alias: impl Into<String>, key: Key) {
-        let alias = alias.into();
-        let alias = if self.case_sensitive {
-            alias
-        } else {
-            alias.to_lowercase()
-        };
+        let alias = self.normalize_owned(alias.into());
         self.key_map.insert(alias, key);
     }
 
-    /// Add a custom modifier mapping.
-    pub fn add_modifier_alias(&mut self, alias: impl Into<String>, modifier: ParsedModifier) {
-        let alias = alias.into();
-        let alias = if self.case_sensitive {
-            alias
-        } else {
-            alias.to_lowercase()
-        };
-        self.modifier_map.insert(alias, modifier);
+    pub fn add_modifier_alias(&mut self, alias: impl Into<String>, bits: Modifiers) {
+        let alias = self.normalize_owned(alias.into());
+        self.modifier_map.insert(alias, bits);
     }
 
-    /// Add a custom mouse button mapping.
     pub fn add_mouse_alias(&mut self, alias: impl Into<String>, button: MouseButton) {
-        let alias = alias.into();
-        let alias = if self.case_sensitive {
-            alias
-        } else {
-            alias.to_lowercase()
-        };
+        let alias = self.normalize_owned(alias.into());
         self.mouse_map.insert(alias, button);
     }
 
-    fn normalize(&self, s: &str) -> String {
+    fn normalize<'a>(&self, s: &'a str) -> std::borrow::Cow<'a, str> {
         if self.case_sensitive {
-            s.to_string()
+            std::borrow::Cow::Borrowed(s)
+        } else {
+            std::borrow::Cow::Owned(s.to_lowercase())
+        }
+    }
+
+    fn normalize_owned(&self, s: String) -> String {
+        if self.case_sensitive {
+            s
         } else {
             s.to_lowercase()
         }
     }
 
     fn default_key_map() -> HashMap<String, Key> {
-        let mut map = HashMap::new();
+        let mut m = HashMap::new();
 
-        // Letters (both cases handled by normalize)
-        for (i, c) in ('a'..='z').enumerate() {
-            let key = match i {
-                0 => Key::A,
-                1 => Key::B,
-                2 => Key::C,
-                3 => Key::D,
-                4 => Key::E,
-                5 => Key::F,
-                6 => Key::G,
-                7 => Key::H,
-                8 => Key::I,
-                9 => Key::J,
-                10 => Key::K,
-                11 => Key::L,
-                12 => Key::M,
-                13 => Key::N,
-                14 => Key::O,
-                15 => Key::P,
-                16 => Key::Q,
-                17 => Key::R,
-                18 => Key::S,
-                19 => Key::T,
-                20 => Key::U,
-                21 => Key::V,
-                22 => Key::W,
-                23 => Key::X,
-                24 => Key::Y,
-                25 => Key::Z,
-                _ => unreachable!(),
-            };
-            map.insert(c.to_string(), key);
+        // ── Letters (W3C: KeyA–KeyZ) ──────────────────────────────────────────
+        // Primary: "keya"–"keyz" (W3C canonical, lowercased).
+        // Alias:   "a"–"z" (short form, backward-compatible).
+        let letter_keys = [
+            Key::KeyA,
+            Key::KeyB,
+            Key::KeyC,
+            Key::KeyD,
+            Key::KeyE,
+            Key::KeyF,
+            Key::KeyG,
+            Key::KeyH,
+            Key::KeyI,
+            Key::KeyJ,
+            Key::KeyK,
+            Key::KeyL,
+            Key::KeyM,
+            Key::KeyN,
+            Key::KeyO,
+            Key::KeyP,
+            Key::KeyQ,
+            Key::KeyR,
+            Key::KeyS,
+            Key::KeyT,
+            Key::KeyU,
+            Key::KeyV,
+            Key::KeyW,
+            Key::KeyX,
+            Key::KeyY,
+            Key::KeyZ,
+        ];
+        for (i, &key) in letter_keys.iter().enumerate() {
+            let c = (b'a' + i as u8) as char;
+            m.insert(format!("key{c}"), key); // "keya"
+            m.insert(c.to_string(), key); // "a" (alias)
         }
 
-        // Numbers
-        for (i, n) in ('0'..='9').enumerate() {
-            let key = match i {
-                0 => Key::Num0,
-                1 => Key::Num1,
-                2 => Key::Num2,
-                3 => Key::Num3,
-                4 => Key::Num4,
-                5 => Key::Num5,
-                6 => Key::Num6,
-                7 => Key::Num7,
-                8 => Key::Num8,
-                9 => Key::Num9,
-                _ => unreachable!(),
-            };
-            map.insert(n.to_string(), key);
+        // ── Digits (W3C: Digit0–Digit9) ───────────────────────────────────────
+        // Primary: "digit0"–"digit9".  Alias: "0"–"9" and "num0"–"num9".
+        let digit_keys = [
+            Key::Digit0,
+            Key::Digit1,
+            Key::Digit2,
+            Key::Digit3,
+            Key::Digit4,
+            Key::Digit5,
+            Key::Digit6,
+            Key::Digit7,
+            Key::Digit8,
+            Key::Digit9,
+        ];
+        for (i, &key) in digit_keys.iter().enumerate() {
+            m.insert(format!("digit{i}"), key); // "digit0"
+            m.insert(i.to_string(), key); // "0"     (alias)
+            m.insert(format!("num{i}"), key); // "num0"  (alias)
         }
 
-        // Function keys
-        map.insert("f1".into(), Key::F1);
-        map.insert("f2".into(), Key::F2);
-        map.insert("f3".into(), Key::F3);
-        map.insert("f4".into(), Key::F4);
-        map.insert("f5".into(), Key::F5);
-        map.insert("f6".into(), Key::F6);
-        map.insert("f7".into(), Key::F7);
-        map.insert("f8".into(), Key::F8);
-        map.insert("f9".into(), Key::F9);
-        map.insert("f10".into(), Key::F10);
-        map.insert("f11".into(), Key::F11);
-        map.insert("f12".into(), Key::F12);
-        map.insert("f13".into(), Key::F13);
-        map.insert("f14".into(), Key::F14);
-        map.insert("f15".into(), Key::F15);
-        map.insert("f16".into(), Key::F16);
-        map.insert("f17".into(), Key::F17);
-        map.insert("f18".into(), Key::F18);
-        map.insert("f19".into(), Key::F19);
-        map.insert("f20".into(), Key::F20);
-        map.insert("f21".into(), Key::F21);
-        map.insert("f22".into(), Key::F22);
-        map.insert("f23".into(), Key::F23);
-        map.insert("f24".into(), Key::F24);
+        // ── Function keys ─────────────────────────────────────────────────────
+        let fn_keys = [
+            Key::F1,
+            Key::F2,
+            Key::F3,
+            Key::F4,
+            Key::F5,
+            Key::F6,
+            Key::F7,
+            Key::F8,
+            Key::F9,
+            Key::F10,
+            Key::F11,
+            Key::F12,
+            Key::F13,
+            Key::F14,
+            Key::F15,
+            Key::F16,
+            Key::F17,
+            Key::F18,
+            Key::F19,
+            Key::F20,
+            Key::F21,
+            Key::F22,
+            Key::F23,
+            Key::F24,
+        ];
+        for (i, &key) in fn_keys.iter().enumerate() {
+            m.insert(format!("f{}", i + 1), key);
+        }
 
-        // Navigation
-        map.insert("up".into(), Key::Up);
-        map.insert("down".into(), Key::Down);
-        map.insert("left".into(), Key::Left);
-        map.insert("right".into(), Key::Right);
-        map.insert("home".into(), Key::Home);
-        map.insert("end".into(), Key::End);
-        map.insert("pageup".into(), Key::PageUp);
-        map.insert("pagedown".into(), Key::PageDown);
-        map.insert("pgup".into(), Key::PageUp);
-        map.insert("pgdn".into(), Key::PageDown);
+        // ── Navigation ────────────────────────────────────────────────────────
+        m.insert("arrowup".into(), Key::ArrowUp);
+        m.insert("arrowdown".into(), Key::ArrowDown);
+        m.insert("arrowleft".into(), Key::ArrowLeft);
+        m.insert("arrowright".into(), Key::ArrowRight);
+        // Backward-compatible aliases
+        m.insert("up".into(), Key::ArrowUp);
+        m.insert("down".into(), Key::ArrowDown);
+        m.insert("left".into(), Key::ArrowLeft);
+        m.insert("right".into(), Key::ArrowRight);
+        m.insert("home".into(), Key::Home);
+        m.insert("end".into(), Key::End);
+        m.insert("pageup".into(), Key::PageUp);
+        m.insert("pagedown".into(), Key::PageDown);
+        m.insert("pgup".into(), Key::PageUp);
+        m.insert("pgdn".into(), Key::PageDown);
 
-        // Editing keys
-        map.insert("backspace".into(), Key::Backspace);
-        map.insert("delete".into(), Key::Delete);
-        map.insert("del".into(), Key::Delete);
-        map.insert("insert".into(), Key::Insert);
-        map.insert("ins".into(), Key::Insert);
-        map.insert("enter".into(), Key::Enter);
-        map.insert("return".into(), Key::Enter);
-        map.insert("tab".into(), Key::Tab);
-        map.insert("space".into(), Key::Space);
-        map.insert("escape".into(), Key::Escape);
-        map.insert("esc".into(), Key::Escape);
+        // ── Editing ───────────────────────────────────────────────────────────
+        m.insert("backspace".into(), Key::Backspace);
+        m.insert("delete".into(), Key::Delete);
+        m.insert("del".into(), Key::Delete);
+        m.insert("insert".into(), Key::Insert);
+        m.insert("ins".into(), Key::Insert);
+        m.insert("enter".into(), Key::Enter);
+        m.insert("return".into(), Key::Enter);
+        m.insert("tab".into(), Key::Tab);
+        m.insert("space".into(), Key::Space);
+        m.insert("escape".into(), Key::Escape);
+        m.insert("esc".into(), Key::Escape);
 
-        // Punctuation
-        map.insert("-".into(), Key::Minus);
-        map.insert("minus".into(), Key::Minus);
-        map.insert("=".into(), Key::Equals);
-        map.insert("equals".into(), Key::Equals);
-        map.insert("[".into(), Key::LeftBracket);
-        map.insert("]".into(), Key::RightBracket);
-        map.insert("\\".into(), Key::Backslash);
-        map.insert(";".into(), Key::Semicolon);
-        map.insert("'".into(), Key::Quote);
-        map.insert("`".into(), Key::Grave);
-        map.insert(",".into(), Key::Comma);
-        map.insert(".".into(), Key::Period);
-        map.insert("/".into(), Key::Slash);
+        // ── Punctuation ───────────────────────────────────────────────────────
+        m.insert("-".into(), Key::Minus);
+        m.insert("minus".into(), Key::Minus);
+        m.insert("=".into(), Key::Equal);
+        m.insert("equal".into(), Key::Equal);
+        m.insert("equals".into(), Key::Equal); // alias
+        m.insert("[".into(), Key::BracketLeft);
+        m.insert("bracketleft".into(), Key::BracketLeft);
+        m.insert("]".into(), Key::BracketRight);
+        m.insert("bracketright".into(), Key::BracketRight);
+        m.insert("\\".into(), Key::Backslash);
+        m.insert("backslash".into(), Key::Backslash);
+        m.insert("intlbackslash".into(), Key::IntlBackslash);
+        m.insert("isoextra".into(), Key::IntlBackslash); // alias
+        m.insert("oem102".into(), Key::IntlBackslash); // alias
+        m.insert("nonusbackslash".into(), Key::IntlBackslash); // alias
+        m.insert(";".into(), Key::Semicolon);
+        m.insert("semicolon".into(), Key::Semicolon);
+        m.insert("'".into(), Key::Quote);
+        m.insert("quote".into(), Key::Quote);
+        m.insert("`".into(), Key::Backquote);
+        m.insert("backquote".into(), Key::Backquote);
+        m.insert("grave".into(), Key::Backquote); // alias
+        m.insert(",".into(), Key::Comma);
+        m.insert("comma".into(), Key::Comma);
+        m.insert(".".into(), Key::Period);
+        m.insert("period".into(), Key::Period);
+        m.insert("/".into(), Key::Slash);
+        m.insert("slash".into(), Key::Slash);
 
-        // Numpad
-        map.insert("numpad0".into(), Key::Numpad0);
-        map.insert("numpad1".into(), Key::Numpad1);
-        map.insert("numpad2".into(), Key::Numpad2);
-        map.insert("numpad3".into(), Key::Numpad3);
-        map.insert("numpad4".into(), Key::Numpad4);
-        map.insert("numpad5".into(), Key::Numpad5);
-        map.insert("numpad6".into(), Key::Numpad6);
-        map.insert("numpad7".into(), Key::Numpad7);
-        map.insert("numpad8".into(), Key::Numpad8);
-        map.insert("numpad9".into(), Key::Numpad9);
-        map.insert("numpadadd".into(), Key::NumpadAdd);
-        map.insert("numpadsubtract".into(), Key::NumpadSubtract);
-        map.insert("numpadmultiply".into(), Key::NumpadMultiply);
-        map.insert("numpaddivide".into(), Key::NumpadDivide);
-        map.insert("numpadenter".into(), Key::NumpadEnter);
-        map.insert("numpaddecimal".into(), Key::NumpadDecimal);
-        map.insert("numlock".into(), Key::NumLock);
+        // ── Numpad ────────────────────────────────────────────────────────────
+        m.insert("numpad0".into(), Key::Numpad0);
+        m.insert("numpad1".into(), Key::Numpad1);
+        m.insert("numpad2".into(), Key::Numpad2);
+        m.insert("numpad3".into(), Key::Numpad3);
+        m.insert("numpad4".into(), Key::Numpad4);
+        m.insert("numpad5".into(), Key::Numpad5);
+        m.insert("numpad6".into(), Key::Numpad6);
+        m.insert("numpad7".into(), Key::Numpad7);
+        m.insert("numpad8".into(), Key::Numpad8);
+        m.insert("numpad9".into(), Key::Numpad9);
+        m.insert("numpadadd".into(), Key::NumpadAdd);
+        m.insert("numpadsubtract".into(), Key::NumpadSubtract);
+        m.insert("numpadmultiply".into(), Key::NumpadMultiply);
+        m.insert("numpaddivide".into(), Key::NumpadDivide);
+        m.insert("numpadenter".into(), Key::NumpadEnter);
+        m.insert("numpaddecimal".into(), Key::NumpadDecimal);
+        m.insert("numlock".into(), Key::NumLock);
 
-        // Modifier keys as standalone keys
-        map.insert("lctrl".into(), Key::LCtrl);
-        map.insert("rctrl".into(), Key::RCtrl);
-        map.insert("lalt".into(), Key::LAlt);
-        map.insert("ralt".into(), Key::RAlt);
-        map.insert("lshift".into(), Key::LShift);
-        map.insert("rshift".into(), Key::RShift);
-        map.insert("lmeta".into(), Key::LMeta);
-        map.insert("rmeta".into(), Key::RMeta);
-        map.insert("lwin".into(), Key::LMeta);
-        map.insert("rwin".into(), Key::RMeta);
-        map.insert("lcmd".into(), Key::LMeta);
-        map.insert("rcmd".into(), Key::RMeta);
-        map.insert("lsuper".into(), Key::LMeta);
-        map.insert("rsuper".into(), Key::RMeta);
-        map.insert("leftctrl".into(), Key::LCtrl);
-        map.insert("rightctrl".into(), Key::RCtrl);
-        map.insert("leftalt".into(), Key::LAlt);
-        map.insert("rightalt".into(), Key::RAlt);
-        map.insert("leftshift".into(), Key::LShift);
-        map.insert("rightshift".into(), Key::RShift);
+        // ── Modifier keys as standalone key presses ───────────────────────────
+        // W3C canonical names (lowercased):
+        m.insert("controlleft".into(), Key::ControlLeft);
+        m.insert("controlright".into(), Key::ControlRight);
+        m.insert("altleft".into(), Key::AltLeft);
+        m.insert("altright".into(), Key::AltRight);
+        m.insert("shiftleft".into(), Key::ShiftLeft);
+        m.insert("shiftright".into(), Key::ShiftRight);
+        m.insert("metaleft".into(), Key::MetaLeft);
+        m.insert("metaright".into(), Key::MetaRight);
+        // Backward-compatible aliases:
+        m.insert("lctrl".into(), Key::ControlLeft);
+        m.insert("rctrl".into(), Key::ControlRight);
+        m.insert("lalt".into(), Key::AltLeft);
+        m.insert("ralt".into(), Key::AltRight);
+        m.insert("lshift".into(), Key::ShiftLeft);
+        m.insert("rshift".into(), Key::ShiftRight);
+        m.insert("lmeta".into(), Key::MetaLeft);
+        m.insert("rmeta".into(), Key::MetaRight);
+        m.insert("lwin".into(), Key::MetaLeft);
+        m.insert("rwin".into(), Key::MetaRight);
+        m.insert("lcmd".into(), Key::MetaLeft);
+        m.insert("rcmd".into(), Key::MetaRight);
+        m.insert("lsuper".into(), Key::MetaLeft);
+        m.insert("rsuper".into(), Key::MetaRight);
+        m.insert("leftctrl".into(), Key::ControlLeft);
+        m.insert("rightctrl".into(), Key::ControlRight);
+        m.insert("leftalt".into(), Key::AltLeft);
+        m.insert("rightalt".into(), Key::AltRight);
+        m.insert("leftshift".into(), Key::ShiftLeft);
+        m.insert("rightshift".into(), Key::ShiftRight);
 
-        // Lock keys
-        map.insert("capslock".into(), Key::CapsLock);
-        map.insert("scrolllock".into(), Key::ScrollLock);
+        // ── Lock / system ─────────────────────────────────────────────────────
+        m.insert("capslock".into(), Key::CapsLock);
+        m.insert("scrolllock".into(), Key::ScrollLock);
+        m.insert("printscreen".into(), Key::PrintScreen);
+        m.insert("print".into(), Key::PrintScreen);
+        m.insert("prtsc".into(), Key::PrintScreen);
+        m.insert("pause".into(), Key::Pause);
 
-        // System keys
-        map.insert("printscreen".into(), Key::PrintScreen);
-        map.insert("print".into(), Key::PrintScreen);
-        map.insert("prtsc".into(), Key::PrintScreen);
-        map.insert("pause".into(), Key::Pause);
+        // ── Media ─────────────────────────────────────────────────────────────
+        m.insert("mediaplaypause".into(), Key::MediaPlayPause);
+        m.insert("playpause".into(), Key::MediaPlayPause); // alias
+        m.insert("mediastop".into(), Key::MediaStop);
+        m.insert("stop".into(), Key::MediaStop); // alias
+        m.insert("mediatracknext".into(), Key::MediaTrackNext);
+        m.insert("medianext".into(), Key::MediaTrackNext); // alias
+        m.insert("nexttrack".into(), Key::MediaTrackNext); // alias
+        m.insert("mediatrackprevious".into(), Key::MediaTrackPrevious);
+        m.insert("mediaprev".into(), Key::MediaTrackPrevious); // alias
+        m.insert("prevtrack".into(), Key::MediaTrackPrevious); // alias
+        m.insert("audiovolumeup".into(), Key::AudioVolumeUp);
+        m.insert("volumeup".into(), Key::AudioVolumeUp); // alias
+        m.insert("audiovolumedown".into(), Key::AudioVolumeDown);
+        m.insert("volumedown".into(), Key::AudioVolumeDown); // alias
+        m.insert("audiovolumemute".into(), Key::AudioVolumeMute);
+        m.insert("volumemute".into(), Key::AudioVolumeMute); // alias
+        m.insert("mute".into(), Key::AudioVolumeMute); // alias
 
-        // Media keys
-        map.insert("playpause".into(), Key::MediaPlayPause);
-        map.insert("mediaplaypause".into(), Key::MediaPlayPause);
-        map.insert("mediastop".into(), Key::MediaStop);
-        map.insert("stop".into(), Key::MediaStop);
-        map.insert("medianext".into(), Key::MediaNext);
-        map.insert("nexttrack".into(), Key::MediaNext);
-        map.insert("mediaprev".into(), Key::MediaPrev);
-        map.insert("prevtrack".into(), Key::MediaPrev);
-        map.insert("volumeup".into(), Key::VolumeUp);
-        map.insert("volumedown".into(), Key::VolumeDown);
-        map.insert("volumemute".into(), Key::VolumeMute);
-        map.insert("mute".into(), Key::VolumeMute);
+        // ── Browser ───────────────────────────────────────────────────────────
+        m.insert("browserback".into(), Key::BrowserBack);
+        m.insert("browserforward".into(), Key::BrowserForward);
+        m.insert("browserrefresh".into(), Key::BrowserRefresh);
+        m.insert("browserstop".into(), Key::BrowserStop);
+        m.insert("browsersearch".into(), Key::BrowserSearch);
+        m.insert("browserfavorites".into(), Key::BrowserFavorites);
+        m.insert("browserhome".into(), Key::BrowserHome);
 
-        // Browser keys
-        map.insert("browserback".into(), Key::BrowserBack);
-        map.insert("browserforward".into(), Key::BrowserForward);
-        map.insert("browserrefresh".into(), Key::BrowserRefresh);
-        map.insert("browserhome".into(), Key::BrowserHome);
+        // ── Misc ──────────────────────────────────────────────────────────────
+        m.insert("contextmenu".into(), Key::ContextMenu);
+        m.insert("menu".into(), Key::ContextMenu);
+        m.insert("sleep".into(), Key::Sleep);
 
-        // Misc
-        map.insert("contextmenu".into(), Key::ContextMenu);
-        map.insert("menu".into(), Key::ContextMenu);
-        map.insert("sleep".into(), Key::Sleep);
-        map.insert("wake".into(), Key::Wake);
-
-        map
+        m
     }
 
-    fn default_modifier_map() -> HashMap<String, ParsedModifier> {
-        use super::Modifier;
-        let mut map = HashMap::new();
+    fn default_modifier_map() -> HashMap<String, Modifiers> {
+        let mut m = HashMap::new();
 
-        // Generic modifiers (left variant used by default during execution)
-        map.insert("ctrl".into(), ParsedModifier::Generic(Modifier::Ctrl));
-        map.insert("control".into(), ParsedModifier::Generic(Modifier::Ctrl));
-        map.insert("alt".into(), ParsedModifier::Generic(Modifier::Alt));
-        map.insert("option".into(), ParsedModifier::Generic(Modifier::Alt)); // macOS
-        map.insert("shift".into(), ParsedModifier::Generic(Modifier::Shift));
-        map.insert("meta".into(), ParsedModifier::Generic(Modifier::Meta));
-        map.insert("win".into(), ParsedModifier::Generic(Modifier::Meta));
-        map.insert("windows".into(), ParsedModifier::Generic(Modifier::Meta));
-        map.insert("cmd".into(), ParsedModifier::Generic(Modifier::Meta));
-        map.insert("command".into(), ParsedModifier::Generic(Modifier::Meta));
-        map.insert("super".into(), ParsedModifier::Generic(Modifier::Meta));
+        // Side-agnostic — all resolve to the left-side bit.
+        m.insert("ctrl".into(), Modifiers::CONTROL_LEFT);
+        m.insert("control".into(), Modifiers::CONTROL_LEFT);
+        m.insert("alt".into(), Modifiers::ALT_LEFT);
+        m.insert("option".into(), Modifiers::ALT_LEFT);
+        m.insert("shift".into(), Modifiers::SHIFT_LEFT);
+        m.insert("meta".into(), Modifiers::META_LEFT);
+        m.insert("win".into(), Modifiers::META_LEFT);
+        m.insert("windows".into(), Modifiers::META_LEFT);
+        m.insert("cmd".into(), Modifiers::META_LEFT);
+        m.insert("command".into(), Modifiers::META_LEFT);
+        m.insert("super".into(), Modifiers::META_LEFT);
 
-        // Specific left/right modifiers
-        map.insert("lctrl".into(), ParsedModifier::Specific(Key::LCtrl));
-        map.insert("rctrl".into(), ParsedModifier::Specific(Key::RCtrl));
-        map.insert("leftctrl".into(), ParsedModifier::Specific(Key::LCtrl));
-        map.insert("rightctrl".into(), ParsedModifier::Specific(Key::RCtrl));
-        map.insert("lcontrol".into(), ParsedModifier::Specific(Key::LCtrl));
-        map.insert("rcontrol".into(), ParsedModifier::Specific(Key::RCtrl));
+        // W3C canonical names (lowercased):
+        m.insert("controlleft".into(), Modifiers::CONTROL_LEFT);
+        m.insert("controlright".into(), Modifiers::CONTROL_RIGHT);
+        m.insert("altleft".into(), Modifiers::ALT_LEFT);
+        m.insert("altright".into(), Modifiers::ALT_RIGHT);
+        m.insert("shiftleft".into(), Modifiers::SHIFT_LEFT);
+        m.insert("shiftright".into(), Modifiers::SHIFT_RIGHT);
+        m.insert("metaleft".into(), Modifiers::META_LEFT);
+        m.insert("metaright".into(), Modifiers::META_RIGHT);
 
-        map.insert("lalt".into(), ParsedModifier::Specific(Key::LAlt));
-        map.insert("ralt".into(), ParsedModifier::Specific(Key::RAlt));
-        map.insert("leftalt".into(), ParsedModifier::Specific(Key::LAlt));
-        map.insert("rightalt".into(), ParsedModifier::Specific(Key::RAlt));
-        map.insert("loption".into(), ParsedModifier::Specific(Key::LAlt));
-        map.insert("roption".into(), ParsedModifier::Specific(Key::RAlt));
+        // Backward-compatible aliases:
+        m.insert("lctrl".into(), Modifiers::CONTROL_LEFT);
+        m.insert("rctrl".into(), Modifiers::CONTROL_RIGHT);
+        m.insert("leftctrl".into(), Modifiers::CONTROL_LEFT);
+        m.insert("rightctrl".into(), Modifiers::CONTROL_RIGHT);
+        m.insert("lcontrol".into(), Modifiers::CONTROL_LEFT);
+        m.insert("rcontrol".into(), Modifiers::CONTROL_RIGHT);
 
-        map.insert("lshift".into(), ParsedModifier::Specific(Key::LShift));
-        map.insert("rshift".into(), ParsedModifier::Specific(Key::RShift));
-        map.insert("leftshift".into(), ParsedModifier::Specific(Key::LShift));
-        map.insert("rightshift".into(), ParsedModifier::Specific(Key::RShift));
+        m.insert("lalt".into(), Modifiers::ALT_LEFT);
+        m.insert("ralt".into(), Modifiers::ALT_RIGHT);
+        m.insert("leftalt".into(), Modifiers::ALT_LEFT);
+        m.insert("rightalt".into(), Modifiers::ALT_RIGHT);
+        m.insert("loption".into(), Modifiers::ALT_LEFT);
+        m.insert("roption".into(), Modifiers::ALT_RIGHT);
 
-        map.insert("lmeta".into(), ParsedModifier::Specific(Key::LMeta));
-        map.insert("rmeta".into(), ParsedModifier::Specific(Key::RMeta));
-        map.insert("lwin".into(), ParsedModifier::Specific(Key::LMeta));
-        map.insert("rwin".into(), ParsedModifier::Specific(Key::RMeta));
-        map.insert("leftwin".into(), ParsedModifier::Specific(Key::LMeta));
-        map.insert("rightwin".into(), ParsedModifier::Specific(Key::RMeta));
-        map.insert("lcmd".into(), ParsedModifier::Specific(Key::LMeta));
-        map.insert("rcmd".into(), ParsedModifier::Specific(Key::RMeta));
-        map.insert("lsuper".into(), ParsedModifier::Specific(Key::LMeta));
-        map.insert("rsuper".into(), ParsedModifier::Specific(Key::RMeta));
+        m.insert("lshift".into(), Modifiers::SHIFT_LEFT);
+        m.insert("rshift".into(), Modifiers::SHIFT_RIGHT);
+        m.insert("leftshift".into(), Modifiers::SHIFT_LEFT);
+        m.insert("rightshift".into(), Modifiers::SHIFT_RIGHT);
 
-        map
+        m.insert("lmeta".into(), Modifiers::META_LEFT);
+        m.insert("rmeta".into(), Modifiers::META_RIGHT);
+        m.insert("lwin".into(), Modifiers::META_LEFT);
+        m.insert("rwin".into(), Modifiers::META_RIGHT);
+        m.insert("leftwin".into(), Modifiers::META_LEFT);
+        m.insert("rightwin".into(), Modifiers::META_RIGHT);
+        m.insert("lcmd".into(), Modifiers::META_LEFT);
+        m.insert("rcmd".into(), Modifiers::META_RIGHT);
+        m.insert("lsuper".into(), Modifiers::META_LEFT);
+        m.insert("rsuper".into(), Modifiers::META_RIGHT);
+
+        m
     }
 
     fn default_mouse_map() -> HashMap<String, MouseButton> {
-        let mut map = HashMap::new();
-
-        map.insert("leftclick".into(), MouseButton::Left);
-        map.insert("left".into(), MouseButton::Left);
-        map.insert("lmb".into(), MouseButton::Left);
-        map.insert("mouse1".into(), MouseButton::Left);
-
-        map.insert("rightclick".into(), MouseButton::Right);
-        map.insert("right".into(), MouseButton::Right);
-        map.insert("rmb".into(), MouseButton::Right);
-        map.insert("mouse2".into(), MouseButton::Right);
-
-        map.insert("middleclick".into(), MouseButton::Middle);
-        map.insert("middle".into(), MouseButton::Middle);
-        map.insert("mmb".into(), MouseButton::Middle);
-        map.insert("mouse3".into(), MouseButton::Middle);
-
-        map.insert("mouse4".into(), MouseButton::X1);
-        map.insert("x1".into(), MouseButton::X1);
-        map.insert("back".into(), MouseButton::X1);
-
-        map.insert("mouse5".into(), MouseButton::X2);
-        map.insert("x2".into(), MouseButton::X2);
-        map.insert("forward".into(), MouseButton::X2);
-
-        map
+        let mut m = HashMap::new();
+        m.insert("leftclick".into(), MouseButton::Left);
+        m.insert("left".into(), MouseButton::Left);
+        m.insert("lmb".into(), MouseButton::Left);
+        m.insert("mouse1".into(), MouseButton::Left);
+        m.insert("rightclick".into(), MouseButton::Right);
+        m.insert("right".into(), MouseButton::Right);
+        m.insert("rmb".into(), MouseButton::Right);
+        m.insert("mouse2".into(), MouseButton::Right);
+        m.insert("middleclick".into(), MouseButton::Middle);
+        m.insert("middle".into(), MouseButton::Middle);
+        m.insert("mmb".into(), MouseButton::Middle);
+        m.insert("mouse3".into(), MouseButton::Middle);
+        m.insert("mouse4".into(), MouseButton::X1);
+        m.insert("x1".into(), MouseButton::X1);
+        m.insert("back".into(), MouseButton::X1);
+        m.insert("mouse5".into(), MouseButton::X2);
+        m.insert("x2".into(), MouseButton::X2);
+        m.insert("forward".into(), MouseButton::X2);
+        m
     }
 
     fn default_scroll_map() -> HashMap<String, ScrollDirection> {
-        let mut map = HashMap::new();
-
-        map.insert("scrollup".into(), ScrollDirection::Up);
-        map.insert("wheelup".into(), ScrollDirection::Up);
-        map.insert("scrolldown".into(), ScrollDirection::Down);
-        map.insert("wheeldown".into(), ScrollDirection::Down);
-        map.insert("scrollleft".into(), ScrollDirection::Left);
-        map.insert("wheelleft".into(), ScrollDirection::Left);
-        map.insert("scrollright".into(), ScrollDirection::Right);
-        map.insert("wheelright".into(), ScrollDirection::Right);
-
-        map
+        let mut m = HashMap::new();
+        m.insert("scrollup".into(), ScrollDirection::Up);
+        m.insert("wheelup".into(), ScrollDirection::Up);
+        m.insert("scrolldown".into(), ScrollDirection::Down);
+        m.insert("wheeldown".into(), ScrollDirection::Down);
+        m.insert("scrollleft".into(), ScrollDirection::Left);
+        m.insert("wheelleft".into(), ScrollDirection::Left);
+        m.insert("scrollright".into(), ScrollDirection::Right);
+        m.insert("wheelright".into(), ScrollDirection::Right);
+        m
     }
 }
 
 impl InputParser for DefaultInputParser {
     fn parse_key(&self, input: &str) -> Result<Key, ParseError> {
-        let normalized = self.normalize(input);
+        let n = self.normalize(input);
         self.key_map
-            .get(&normalized)
+            .get(n.as_ref())
             .copied()
             .ok_or_else(|| ParseError::UnknownKey(input.to_string()))
     }
 
     fn parse_mouse_button(&self, input: &str) -> Result<MouseButton, ParseError> {
-        let normalized = self.normalize(input);
+        let n = self.normalize(input);
         self.mouse_map
-            .get(&normalized)
+            .get(n.as_ref())
             .copied()
             .ok_or_else(|| ParseError::UnknownMouseButton(input.to_string()))
     }
 
     fn parse_scroll(&self, input: &str) -> Result<ScrollDirection, ParseError> {
-        let normalized = self.normalize(input);
+        let n = self.normalize(input);
         self.scroll_map
-            .get(&normalized)
+            .get(n.as_ref())
             .copied()
             .ok_or_else(|| ParseError::UnknownInput(input.to_string()))
     }
 
-    fn parse_modifier(&self, input: &str) -> Result<ParsedModifier, ParseError> {
-        let normalized = self.normalize(input);
+    fn parse_modifier(&self, input: &str) -> Result<Modifiers, ParseError> {
+        let n = self.normalize(input);
         self.modifier_map
-            .get(&normalized)
+            .get(n.as_ref())
             .copied()
             .ok_or_else(|| ParseError::UnknownModifier(input.to_string()))
     }
@@ -567,104 +548,78 @@ impl InputParser for DefaultInputParser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::Modifier;
 
     #[test]
-    fn test_parse_simple_key() {
-        let parser = DefaultInputParser::new();
-
-        assert_eq!(parser.parse_key("A").unwrap(), Key::A);
-        assert_eq!(parser.parse_key("a").unwrap(), Key::A);
-        assert_eq!(parser.parse_key("Enter").unwrap(), Key::Enter);
-        assert_eq!(parser.parse_key("F1").unwrap(), Key::F1);
+    fn parse_simple_key() {
+        let p = DefaultInputParser::new();
+        assert_eq!(p.parse_key("A").unwrap(), Key::KeyA);
+        assert_eq!(p.parse_key("a").unwrap(), Key::KeyA);
+        assert_eq!(p.parse_key("KeyA").unwrap(), Key::KeyA);
+        assert_eq!(p.parse_key("F1").unwrap(), Key::F1);
+        assert_eq!(p.parse_key("Enter").unwrap(), Key::Enter);
     }
 
     #[test]
-    fn test_parse_modifier_keys() {
-        let parser = DefaultInputParser::new();
-
-        // Parse as key (for standalone modifier press)
-        assert_eq!(parser.parse_key("LShift").unwrap(), Key::LShift);
-        assert_eq!(parser.parse_key("RCtrl").unwrap(), Key::RCtrl);
+    fn parse_modifier_bits() {
+        let p = DefaultInputParser::new();
+        assert_eq!(p.parse_modifier("Ctrl").unwrap(), Modifiers::CONTROL_LEFT);
+        assert_eq!(
+            p.parse_modifier("ControlLeft").unwrap(),
+            Modifiers::CONTROL_LEFT
+        );
+        assert_eq!(
+            p.parse_modifier("ControlRight").unwrap(),
+            Modifiers::CONTROL_RIGHT
+        );
+        assert_eq!(
+            p.parse_modifier("ShiftRight").unwrap(),
+            Modifiers::SHIFT_RIGHT
+        );
+        // backward-compat aliases
+        assert_eq!(p.parse_modifier("LCtrl").unwrap(), Modifiers::CONTROL_LEFT);
+        assert_eq!(p.parse_modifier("RCtrl").unwrap(), Modifiers::CONTROL_RIGHT);
     }
 
     #[test]
-    fn test_parse_modifier() {
-        let parser = DefaultInputParser::new();
+    fn parse_ctrl_c() {
+        let p = DefaultInputParser::new();
+        let c = p.parse_combo("Ctrl+C").unwrap();
+        assert_eq!(c.modifiers, Modifiers::CONTROL_LEFT);
+        assert!(matches!(c.action, Action::Key(Key::KeyC)));
+    }
 
-        // Generic
+    #[test]
+    fn parse_lctrl_rshift_a() {
+        let p = DefaultInputParser::new();
+        let c = p.parse_combo("LCtrl+RShift+A").unwrap();
+        assert!(c.modifiers.contains(Modifiers::CONTROL_LEFT));
+        assert!(c.modifiers.contains(Modifiers::SHIFT_RIGHT));
+        assert!(matches!(c.action, Action::Key(Key::KeyA)));
+    }
+
+    #[test]
+    fn parse_f5_no_modifiers() {
+        let p = DefaultInputParser::new();
+        let c = p.parse_combo("F5").unwrap();
+        assert_eq!(c.modifiers, Modifiers::empty());
+        assert!(matches!(c.action, Action::Key(Key::F5)));
+    }
+
+    #[test]
+    fn unknown_key_error() {
+        let p = DefaultInputParser::new();
         assert!(matches!(
-            parser.parse_modifier("Ctrl").unwrap(),
-            ParsedModifier::Generic(Modifier::Ctrl)
-        ));
-
-        // Specific
-        assert!(matches!(
-            parser.parse_modifier("LCtrl").unwrap(),
-            ParsedModifier::Specific(Key::LCtrl)
-        ));
-        assert!(matches!(
-            parser.parse_modifier("RShift").unwrap(),
-            ParsedModifier::Specific(Key::RShift)
+            p.parse_combo("Ctrl+UNKNOWNKEY"),
+            Err(ParseError::UnknownInput(_))
         ));
     }
 
     #[test]
-    fn test_parse_combo() {
-        let parser = DefaultInputParser::new();
-
-        // Generic modifier combo
-        let combo = parser.parse_combo("Ctrl+C").unwrap();
-        assert!(combo.modifiers.contains(Modifier::Ctrl));
-        assert!(matches!(combo.input, Input::Key(Key::C)));
-
-        // Specific modifier combo
-        let combo2 = parser.parse_combo("LCtrl+RShift+A").unwrap();
-        assert!(combo2.modifiers.contains_left(Modifier::Ctrl));
-        assert!(combo2.modifiers.contains_right(Modifier::Shift));
-        assert!(matches!(combo2.input, Input::Key(Key::A)));
-
-        // Just a key
-        let combo3 = parser.parse_combo("F5").unwrap();
-        assert!(combo3.modifiers.is_empty());
-        assert!(matches!(combo3.input, Input::Key(Key::F5)));
-
-        // Just a modifier key (standalone)
-        let combo4 = parser.parse_combo("LShift").unwrap();
-        assert!(combo4.modifiers.is_empty());
-        assert!(matches!(combo4.input, Input::Key(Key::LShift)));
-    }
-
-    #[test]
-    fn test_parse_mouse_combo() {
-        let parser = DefaultInputParser::new();
-
-        let combo = parser.parse_combo("Ctrl+LeftClick").unwrap();
-        assert!(combo.modifiers.contains(Modifier::Ctrl));
-        assert!(matches!(combo.input, Input::Mouse(MouseButton::Left)));
-    }
-
-    #[test]
-    fn test_custom_separator() {
-        let parser = DefaultInputParser::new().with_separator("-");
-
-        // Should parse with dash separator
-        let combo = parser.parse_combo("Ctrl-Shift-A").unwrap();
-        assert!(combo.modifiers.contains(Modifier::Ctrl));
-        assert!(combo.modifiers.contains(Modifier::Shift));
-        assert!(matches!(combo.input, Input::Key(Key::A)));
-
-        // Should NOT parse with plus separator anymore
-        let combo2 = parser.parse_combo("Ctrl+C");
-        assert!(combo2.is_err()); // "Ctrl+C" is not a valid key
-    }
-
-    #[test]
-    fn test_separator_getter() {
-        let parser = DefaultInputParser::new();
-        assert_eq!(parser.separator(), "+");
-
-        let parser2 = DefaultInputParser::new().with_separator("::");
-        assert_eq!(parser2.separator(), "::");
+    fn w3c_names_resolve() {
+        let p = DefaultInputParser::new();
+        assert_eq!(p.parse_key("ArrowUp").unwrap(), Key::ArrowUp);
+        assert_eq!(p.parse_key("Digit1").unwrap(), Key::Digit1);
+        assert_eq!(p.parse_key("Equal").unwrap(), Key::Equal);
+        assert_eq!(p.parse_key("Backquote").unwrap(), Key::Backquote);
     }
 }

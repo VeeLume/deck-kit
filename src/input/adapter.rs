@@ -1,25 +1,9 @@
 // input/adapter.rs
-//! Default input adapter for executing input combos via the event bus.
-//!
-//! This adapter provides an easy way to integrate input execution into
-//! the Stream Deck plugin architecture. It listens for input execution
-//! requests and executes them using the platform's default executor.
-//!
-//! # Example
-//!
-//! ```ignore
-//! use streamdeck_lib::input::{InputAdapter, INPUT_EXECUTE, InputCombo, Key};
-//! use streamdeck_lib::events::{TopicId, ErasedTopic};
-//!
-//! // Register the adapter with the runtime
-//! let adapter = InputAdapter::new();
-//!
-//! // From elsewhere, send an input execution request via the bus:
-//! bus.publish_t(INPUT_EXECUTE, InputCombo::new(Key::A).ctrl());
-//! ```
+//! Bus adapter for dispatching input combos to the platform executor.
 
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use crossbeam_channel::Receiver;
 use tracing::{debug, error, trace, warn};
@@ -29,43 +13,34 @@ use crate::bus::Bus;
 use crate::context::Context;
 use crate::events::{ErasedTopic, TopicId};
 
-use super::{DefaultInputExecutor, DefaultInputParser, InputCombo, InputExecutor, InputParser};
+use super::combo::InputCombo;
+use super::executor::{DefaultExecutor, InputExecutor};
+use super::parser::{DefaultInputParser, InputParser};
 
-// ============================================================================
-// Topic IDs for input events
-// ============================================================================
+// ─── Topic IDs ───────────────────────────────────────────────────────────────
 
-/// Topic for requesting execution of an InputCombo.
+/// Execute a single `InputCombo`.
 pub const INPUT_EXECUTE: TopicId<InputCombo> = TopicId::new("input.execute");
 
-/// Topic for requesting execution of multiple InputCombos in sequence.
-pub const INPUT_EXECUTE_SEQUENCE: TopicId<InputSequence> = TopicId::new("input.execute_sequence");
+/// Execute a sequence of `InputCombo`s with a delay between each.
+pub const INPUT_EXECUTE_SEQUENCE: TopicId<Sequence> = TopicId::new("input.execute_sequence");
 
-/// Topic for requesting execution of a combo string (will be parsed).
+/// Parse and execute a single combo string (e.g. `"Ctrl+C"`).
 pub const INPUT_EXECUTE_STRING: TopicId<String> = TopicId::new("input.execute_string");
 
-/// Topic for requesting execution of multiple combo strings in sequence.
-pub const INPUT_EXECUTE_STRING_SEQUENCE: TopicId<StringSequence> =
-    TopicId::new("input.execute_string_sequence");
-
-/// Topic for typing text using Unicode character input.
+/// Type text using Unicode character input.
 pub const INPUT_TYPE_TEXT: TopicId<TypeTextRequest> = TopicId::new("input.type_text");
 
-// ============================================================================
-// Request types
-// ============================================================================
+// ─── Request types ────────────────────────────────────────────────────────────
 
-/// A sequence of input combos with optional delay between them.
+/// A sequence of combos with a configurable inter-combo delay.
 #[derive(Debug, Clone)]
-pub struct InputSequence {
-    /// The combos to execute in order.
+pub struct Sequence {
     pub combos: Vec<InputCombo>,
-    /// Delay in milliseconds between each combo.
     pub delay_ms: u64,
 }
 
-impl InputSequence {
-    /// Create a new sequence with default 50ms delay.
+impl Sequence {
     pub fn new(combos: Vec<InputCombo>) -> Self {
         Self {
             combos,
@@ -73,62 +48,19 @@ impl InputSequence {
         }
     }
 
-    /// Create a new sequence with a custom delay.
     pub fn with_delay(combos: Vec<InputCombo>, delay_ms: u64) -> Self {
         Self { combos, delay_ms }
     }
-
-    /// Create from an iterator of combos.
-    pub fn from_iter(iter: impl IntoIterator<Item = InputCombo>) -> Self {
-        Self::new(iter.into_iter().collect())
-    }
 }
 
-/// A sequence of combo strings with optional delay between them.
-#[derive(Debug, Clone)]
-pub struct StringSequence {
-    /// The combo strings to parse and execute in order.
-    pub combos: Vec<String>,
-    /// Delay in milliseconds between each combo.
-    pub delay_ms: u64,
-}
-
-impl StringSequence {
-    /// Create a new sequence with default 50ms delay.
-    pub fn new(combos: Vec<String>) -> Self {
-        Self {
-            combos,
-            delay_ms: 50,
-        }
-    }
-
-    /// Create a new sequence with a custom delay.
-    pub fn with_delay(combos: Vec<String>, delay_ms: u64) -> Self {
-        Self { combos, delay_ms }
-    }
-
-    /// Create from string slices.
-    pub fn from_strs(strs: &[&str]) -> Self {
-        Self::new(strs.iter().map(|s| s.to_string()).collect())
-    }
-
-    /// Create from an iterator of strings.
-    pub fn from_iter(iter: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        Self::new(iter.into_iter().map(|s| s.into()).collect())
-    }
-}
-
-/// Request to type text using Unicode character input.
+/// Request to type text character-by-character.
 #[derive(Debug, Clone)]
 pub struct TypeTextRequest {
-    /// The text to type.
     pub text: String,
-    /// Delay in milliseconds between each character (0 for no delay).
     pub delay_ms: u64,
 }
 
 impl TypeTextRequest {
-    /// Create a new text typing request with no delay between characters.
     pub fn new(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
@@ -136,7 +68,6 @@ impl TypeTextRequest {
         }
     }
 
-    /// Create a new text typing request with a specified delay between characters.
     pub fn with_delay(text: impl Into<String>, delay_ms: u64) -> Self {
         Self {
             text: text.into(),
@@ -145,33 +76,8 @@ impl TypeTextRequest {
     }
 }
 
-// ============================================================================
-// InputAdapter
-// ============================================================================
+// ─── InputAdapter ─────────────────────────────────────────────────────────────
 
-/// Default adapter for executing input combos.
-///
-/// This adapter listens for input execution requests on the bus and executes
-/// them using the platform's default executor.
-///
-/// # Topics
-///
-/// The adapter listens on the following topics:
-/// - `INPUT_EXECUTE` - Execute a single `InputCombo`
-/// - `INPUT_EXECUTE_SEQUENCE` - Execute multiple `InputCombo`s in sequence
-/// - `INPUT_EXECUTE_STRING` - Parse and execute a combo string like "Ctrl+C"
-/// - `INPUT_EXECUTE_STRING_SEQUENCE` - Parse and execute multiple combo strings
-///
-/// # Example
-///
-/// ```ignore
-/// use streamdeck_lib::input::{InputAdapter, INPUT_EXECUTE, InputCombo, Key};
-///
-/// // Create and register the adapter
-/// let adapter = InputAdapter::new();
-///
-/// // The adapter will be started by the runtime and listen for requests
-/// ```
 pub struct InputAdapter {
     policy: StartPolicy,
     parser: Arc<dyn InputParser>,
@@ -185,28 +91,24 @@ impl Default for InputAdapter {
 }
 
 impl InputAdapter {
-    /// Create a new input adapter with default parser and executor.
     pub fn new() -> Self {
         Self {
             policy: StartPolicy::Eager,
             parser: Arc::new(DefaultInputParser::new()),
-            executor: Arc::new(DefaultInputExecutor::new()),
+            executor: Arc::new(DefaultExecutor::new()),
         }
     }
 
-    /// Set the start policy for this adapter.
     pub fn with_policy(mut self, policy: StartPolicy) -> Self {
         self.policy = policy;
         self
     }
 
-    /// Use a custom parser for parsing combo strings.
     pub fn with_parser(mut self, parser: impl InputParser + 'static) -> Self {
         self.parser = Arc::new(parser);
         self
     }
 
-    /// Use a custom executor for executing combos.
     pub fn with_executor(mut self, executor: impl InputExecutor + 'static) -> Self {
         self.executor = Arc::new(executor);
         self
@@ -227,7 +129,6 @@ impl Adapter for InputAdapter {
             "input.execute",
             "input.execute_sequence",
             "input.execute_string",
-            "input.execute_string_sequence",
             "input.type_text",
         ]
     }
@@ -241,175 +142,114 @@ impl Adapter for InputAdapter {
         let parser = Arc::clone(&self.parser);
         let executor = Arc::clone(&self.executor);
 
-        // Create shutdown channel
         let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded::<()>(1);
 
         let handle = thread::Builder::new()
             .name("input-adapter".into())
             .spawn(move || {
                 debug!("Input adapter started");
-
-                // Create a local adapter instance for processing
-                let adapter = InputAdapterWorker { parser, executor };
-
+                let worker = Worker { parser, executor };
                 loop {
                     crossbeam_channel::select! {
-                        recv(rx) -> msg => {
-                            match msg {
-                                Ok(event) => adapter.process_event(&event),
-                                Err(_) => {
-                                    debug!("Input adapter channel closed");
-                                    break;
-                                }
-                            }
-                        }
+                        recv(rx) -> msg => match msg {
+                            Ok(event) => worker.process(&event),
+                            Err(_)    => { debug!("Input adapter channel closed"); break; }
+                        },
                         recv(shutdown_rx) -> _ => {
-                            debug!("Input adapter received shutdown signal");
+                            debug!("Input adapter received shutdown");
                             break;
                         }
                     }
                 }
-
                 debug!("Input adapter stopped");
             })
             .map_err(|e| {
-                AdapterError::Init(format!("Failed to spawn input adapter thread: {}", e))
+                AdapterError::Init(format!("failed to spawn input-adapter thread: {e}"))
             })?;
 
         Ok(AdapterHandle::from_crossbeam(handle, shutdown_tx))
     }
 }
 
-/// Internal worker struct for the adapter thread.
-struct InputAdapterWorker {
+struct Worker {
     parser: Arc<dyn InputParser>,
     executor: Arc<dyn InputExecutor>,
 }
 
-impl InputAdapterWorker {
-    fn process_event(&self, event: &ErasedTopic) {
-        // Single combo execution
+impl Worker {
+    fn process(&self, event: &ErasedTopic) {
         if let Some(combo) = event.downcast(INPUT_EXECUTE) {
-            trace!("Executing combo: {:?}", combo);
-            if let Err(e) = self.executor.execute_combo(combo) {
-                error!("Failed to execute combo: {}", e);
+            trace!("execute combo: {combo}");
+            if let Err(e) = self.executor.execute(combo) {
+                error!("execute combo failed: {e}");
             }
             return;
         }
 
-        // Sequence execution
         if let Some(seq) = event.downcast(INPUT_EXECUTE_SEQUENCE) {
-            trace!("Executing sequence of {} combos", seq.combos.len());
-            if let Err(e) = self.executor.execute_sequence(&seq.combos, seq.delay_ms) {
-                error!("Failed to execute sequence: {}", e);
+            trace!("execute sequence of {} combos", seq.combos.len());
+            let delay = Duration::from_millis(seq.delay_ms);
+            if let Err(e) = self.executor.execute_all(&seq.combos, delay) {
+                error!("execute sequence failed: {e}");
             }
             return;
         }
 
-        // String parsing and execution
-        if let Some(combo_str) = event.downcast(INPUT_EXECUTE_STRING) {
-            trace!("Parsing and executing: {}", combo_str);
-            match self.parser.parse_combo(combo_str) {
+        if let Some(s) = event.downcast(INPUT_EXECUTE_STRING) {
+            trace!("execute string: {s}");
+            match self.parser.parse_combo(s) {
                 Ok(combo) => {
-                    if let Err(e) = self.executor.execute_combo(&combo) {
-                        error!("Failed to execute parsed combo '{}': {}", combo_str, e);
+                    if let Err(e) = self.executor.execute(&combo) {
+                        error!("execute parsed combo '{s}' failed: {e}");
                     }
                 }
-                Err(e) => {
-                    warn!("Failed to parse combo '{}': {}", combo_str, e);
-                }
+                Err(e) => warn!("parse combo '{s}' failed: {e}"),
             }
             return;
         }
 
-        // String sequence parsing and execution
-        if let Some(seq) = event.downcast(INPUT_EXECUTE_STRING_SEQUENCE) {
-            trace!("Parsing and executing {} combo strings", seq.combos.len());
-            let mut parsed = Vec::with_capacity(seq.combos.len());
-            for combo_str in &seq.combos {
-                match self.parser.parse_combo(combo_str) {
-                    Ok(combo) => parsed.push(combo),
-                    Err(e) => {
-                        warn!("Failed to parse combo '{}': {}, skipping", combo_str, e);
-                    }
-                }
-            }
-            if !parsed.is_empty() {
-                if let Err(e) = self.executor.execute_sequence(&parsed, seq.delay_ms) {
-                    error!("Failed to execute parsed sequence: {}", e);
-                }
-            }
-            return;
-        }
-
-        // Text typing
         if let Some(req) = event.downcast(INPUT_TYPE_TEXT) {
-            trace!("Typing text: {} chars", req.text.len());
-            if let Err(e) = self.executor.type_text(&req.text, req.delay_ms) {
-                error!("Failed to type text: {}", e);
+            trace!("type text: {} chars", req.text.len());
+            let delay = Duration::from_millis(req.delay_ms);
+            if let Err(e) = self.executor.type_text(&req.text, delay) {
+                error!("type text failed: {e}");
             }
         }
     }
 }
 
-// ============================================================================
-// Convenience functions for publishing input events
-// ============================================================================
+// ─── InputBusExt ─────────────────────────────────────────────────────────────
 
-/// Extension trait for easily publishing input events to the bus.
+/// Convenience extension trait for publishing input events on the bus.
 pub trait InputBusExt {
-    /// Execute a single input combo.
-    fn execute_combo(&self, combo: InputCombo);
-
-    /// Execute a sequence of input combos.
-    fn execute_sequence(&self, combos: Vec<InputCombo>, delay_ms: u64);
-
-    /// Parse and execute a combo string like "Ctrl+C".
-    fn execute_string(&self, combo: impl Into<String>);
-
-    /// Parse and execute a sequence of combo strings.
-    fn execute_string_sequence(&self, combos: &[&str], delay_ms: u64);
-
-    /// Type a string of text using Unicode character input.
-    ///
-    /// This types text character-by-character, which works with any Unicode
-    /// character and is independent of keyboard layout.
-    ///
-    /// # Arguments
-    /// * `text` - The text to type
+    /// Execute a single combo (accepts anything that converts to `InputCombo`).
+    fn execute(&self, combo: impl Into<InputCombo>);
+    /// Execute a sequence of combos with `delay_ms` between each.
+    fn execute_all(&self, combos: Vec<InputCombo>, delay_ms: u64);
+    /// Parse and execute a combo string like `"Ctrl+C"`.
+    fn execute_str(&self, combo: impl Into<String>);
+    /// Type text with no inter-character delay.
     fn type_text(&self, text: impl Into<String>);
-
-    /// Type a string of text with a delay between each character.
-    ///
-    /// # Arguments
-    /// * `text` - The text to type
-    /// * `delay_ms` - Delay in milliseconds between each character
+    /// Type text with `delay_ms` between each character.
     fn type_text_slow(&self, text: impl Into<String>, delay_ms: u64);
 }
 
 impl<B: Bus + ?Sized> InputBusExt for B {
-    fn execute_combo(&self, combo: InputCombo) {
-        self.publish(Arc::new(ErasedTopic::new(INPUT_EXECUTE, combo)));
+    fn execute(&self, combo: impl Into<InputCombo>) {
+        self.publish(Arc::new(ErasedTopic::new(INPUT_EXECUTE, combo.into())));
     }
 
-    fn execute_sequence(&self, combos: Vec<InputCombo>, delay_ms: u64) {
+    fn execute_all(&self, combos: Vec<InputCombo>, delay_ms: u64) {
         self.publish(Arc::new(ErasedTopic::new(
             INPUT_EXECUTE_SEQUENCE,
-            InputSequence::with_delay(combos, delay_ms),
+            Sequence::with_delay(combos, delay_ms),
         )));
     }
 
-    fn execute_string(&self, combo: impl Into<String>) {
+    fn execute_str(&self, combo: impl Into<String>) {
         self.publish(Arc::new(ErasedTopic::new(
             INPUT_EXECUTE_STRING,
             combo.into(),
-        )));
-    }
-
-    fn execute_string_sequence(&self, combos: &[&str], delay_ms: u64) {
-        self.publish(Arc::new(ErasedTopic::new(
-            INPUT_EXECUTE_STRING_SEQUENCE,
-            StringSequence::with_delay(combos.iter().map(|s| s.to_string()).collect(), delay_ms),
         )));
     }
 
