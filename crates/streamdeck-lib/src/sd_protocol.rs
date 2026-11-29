@@ -12,7 +12,7 @@ pub mod outgoing;
 use crossbeam_channel::Sender;
 
 use crate::{
-    events::RuntimeMsg,
+    bus::RuntimeMsg,
     outgoing::{OutgoingEvent, Target, views::*},
 };
 
@@ -118,6 +118,25 @@ impl SdClient {
             SetSettings {
                 context: context.into(),
                 payload: settings,
+            }
+            .into_event(),
+        );
+    }
+    /// Switch `device` to a profile bundled with the plugin (`profile` must
+    /// match the manifest `Profiles[].Name`), optionally at a zero-based
+    /// `page`. `profile: None` switches back to the previous profile.
+    pub fn switch_to_profile(
+        &self,
+        device: impl Into<String>,
+        profile: Option<String>,
+        page: Option<u32>,
+    ) {
+        self.send(
+            SwitchToProfile {
+                context: self.plugin_uuid.clone(),
+                device: device.into(),
+                profile,
+                page,
             }
             .into_event(),
         );

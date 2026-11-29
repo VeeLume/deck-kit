@@ -90,8 +90,12 @@ pub fn ws_url(port: u16) -> String {
 ///
 /// Usage in your `main`:
 /// ```no_run
-/// let _guard = your_crate::telemetry::init("your_plugin_id");
-/// your_crate::launch::run_plugin(build_plugin())?;
+/// use streamdeck_lib::prelude::*;
+///
+/// fn main() -> anyhow::Result<()> {
+///     let _guard = init("com.example.myplugin");
+///     run_plugin(Plugin::new())
+/// }
 /// ```
 pub fn run_plugin(plugin: crate::plugin::Plugin) -> anyhow::Result<()> {
     tracing::info!("streamdeck-lib v{}", env!("CARGO_PKG_VERSION"));

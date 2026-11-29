@@ -1,0 +1,13 @@
+{
+  "$schema": "https://schemas.macro-deck.app/plugin-manifest-v1.schema.json",
+  "manifestVersion": 1,
+  "id": "com.example.hello-rust",
+  "name": "Hello Rust",
+  "version": "0.1.0",
+  "description": "Spike: a native Rust Macro Deck 3 plugin.",
+  "entrypoints": {
+    "win-x64": { "executable": "hello_plugin.exe" }
+  },
+  "license": "MIT",
+  "compatibility": { "macroDeck": ">=3.0.0-0" }
+}

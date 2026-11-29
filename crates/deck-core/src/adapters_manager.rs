@@ -3,7 +3,7 @@ use crate::{
     adapters::{Adapter, AdapterHandle, StartPolicy},
     bus::Bus,
     context::Context,
-    events::{AdapterTarget, ErasedTopic},
+    events::{AdapterControl, AdapterTarget, ErasedTopic},
 };
 use crossbeam_channel::{Sender, unbounded};
 use std::{
@@ -22,7 +22,7 @@ struct RunningAdapter {
     handle: AdapterHandle,
 }
 
-pub(crate) struct AdapterManager {
+pub struct AdapterManager {
     registry: Vec<Arc<dyn Adapter + Send + Sync + 'static>>,
     running: Vec<RunningAdapter>,
     by_name: HashMap<&'static str, Vec<usize>>,
@@ -141,41 +141,41 @@ impl AdapterManager {
 
     // ---- public control API --------------------------------------------
 
-    pub(crate) fn start_all(&mut self, cx: &Context) {
+    pub fn start_all(&mut self, cx: &Context) {
         self.start_where(cx, |_| true);
     }
 
-    pub(crate) fn stop_all(&mut self) {
+    pub fn stop_all(&mut self) {
         self.stop_where(|_| false);
     }
 
-    pub(crate) fn restart_all(&mut self, cx: &Context) {
+    pub fn restart_all(&mut self, cx: &Context) {
         self.stop_all();
         self.start_all(cx);
     }
 
-    pub(crate) fn start_by_policy(&mut self, cx: &Context, policy: StartPolicy) {
+    pub fn start_by_policy(&mut self, cx: &Context, policy: StartPolicy) {
         self.start_where(cx, |a| a.policy() == policy);
     }
 
-    pub(crate) fn stop_by_policy(&mut self, policy: StartPolicy) {
+    pub fn stop_by_policy(&mut self, policy: StartPolicy) {
         self.stop_where(|r| r.policy != policy);
     }
 
-    pub(crate) fn restart_by_policy(&mut self, cx: &Context, policy: StartPolicy) {
+    pub fn restart_by_policy(&mut self, cx: &Context, policy: StartPolicy) {
         self.stop_by_policy(policy);
         self.start_by_policy(cx, policy);
     }
 
-    pub(crate) fn start_by_name(&mut self, cx: &Context, name: &str) {
+    pub fn start_by_name(&mut self, cx: &Context, name: &str) {
         self.start_where(cx, |a| a.name() == name);
     }
 
-    pub(crate) fn stop_by_name(&mut self, name: &str) {
+    pub fn stop_by_name(&mut self, name: &str) {
         self.stop_where(|r| r.name != name);
     }
 
-    pub(crate) fn restart_by_name(&mut self, cx: &Context, name: &str) {
+    pub fn restart_by_name(&mut self, cx: &Context, name: &str) {
         self.stop_by_name(name);
         self.start_by_name(cx, name);
     }
@@ -185,33 +185,57 @@ impl AdapterManager {
         topics.contains(&t)
     }
 
-    pub(crate) fn start_by_topic(&mut self, cx: &Context, topic: &str) {
+    pub fn start_by_topic(&mut self, cx: &Context, topic: &str) {
         self.start_where(cx, |a| a.topics().contains(&topic));
     }
 
-    pub(crate) fn stop_by_topic(&mut self, topic: &str) {
+    pub fn stop_by_topic(&mut self, topic: &str) {
         self.stop_where(|r| !Self::has_topic(r.topics, topic));
     }
 
-    pub(crate) fn restart_by_topic(&mut self, cx: &Context, topic: &str) {
+    pub fn restart_by_topic(&mut self, cx: &Context, topic: &str) {
         self.stop_by_topic(topic);
         self.start_by_topic(cx, topic);
     }
 
-    pub(crate) fn start_by_label(&mut self, cx: &Context, label: &str) {
+    pub fn start_by_label(&mut self, cx: &Context, label: &str) {
         self.start_where(cx, |a| a.labels().contains(&label));
     }
-    pub(crate) fn stop_by_label(&mut self, label: &str) {
+    pub fn stop_by_label(&mut self, label: &str) {
         self.stop_where(|r| !r.labels.contains(&label));
     }
-    pub(crate) fn restart_by_label(&mut self, cx: &Context, label: &str) {
+    pub fn restart_by_label(&mut self, cx: &Context, label: &str) {
         self.stop_by_label(label);
         self.start_by_label(cx, label);
     }
 
+    /// Apply an [`AdapterControl`] request (what `bus.adapter(..)` sends).
+    pub fn control(&mut self, cx: &Context, ctl: AdapterControl) {
+        match ctl {
+            AdapterControl::Start(target) => match target {
+                AdapterTarget::All => self.start_all(cx),
+                AdapterTarget::Policy(p) => self.start_by_policy(cx, p),
+                AdapterTarget::Name(n) => self.start_by_name(cx, n),
+                AdapterTarget::Label(l) => self.start_by_label(cx, l),
+            },
+            AdapterControl::Stop(target) => match target {
+                AdapterTarget::All => self.stop_all(),
+                AdapterTarget::Policy(p) => self.stop_by_policy(p),
+                AdapterTarget::Name(n) => self.stop_by_name(n),
+                AdapterTarget::Label(l) => self.stop_by_label(l),
+            },
+            AdapterControl::Restart(target) => match target {
+                AdapterTarget::All => self.restart_all(cx),
+                AdapterTarget::Policy(p) => self.restart_by_policy(cx, p),
+                AdapterTarget::Name(n) => self.restart_by_name(cx, n),
+                AdapterTarget::Label(l) => self.restart_by_label(cx, l),
+            },
+        }
+    }
+
     // ---- notifications (you already had these) -------------------------
 
-    pub(crate) fn notify_target(&self, target: AdapterTarget, note: Arc<ErasedTopic>) {
+    pub fn notify_target(&self, target: AdapterTarget, note: Arc<ErasedTopic>) {
         match target {
             AdapterTarget::All => self.notify_all(note),
             AdapterTarget::Policy(p) => self.notify_policy(p, note),
@@ -220,13 +244,13 @@ impl AdapterManager {
         }
     }
 
-    pub(crate) fn notify_all(&self, note: Arc<ErasedTopic>) {
+    pub fn notify_all(&self, note: Arc<ErasedTopic>) {
         for r in &self.running {
             let _ = r.tx.send(Arc::clone(&note));
         }
     }
 
-    pub(crate) fn notify_policy(&self, policy: StartPolicy, note: Arc<ErasedTopic>) {
+    pub fn notify_policy(&self, policy: StartPolicy, note: Arc<ErasedTopic>) {
         for r in &self.running {
             if r.policy == policy {
                 let _ = r.tx.send(Arc::clone(&note));
@@ -234,7 +258,7 @@ impl AdapterManager {
         }
     }
 
-    pub(crate) fn notify_name(&self, name: &str, note: Arc<ErasedTopic>) {
+    pub fn notify_name(&self, name: &str, note: Arc<ErasedTopic>) {
         if let Some(ixs) = self.by_name.get(name) {
             for &i in ixs {
                 let _ = self.running[i].tx.send(Arc::clone(&note));
@@ -242,7 +266,7 @@ impl AdapterManager {
         }
     }
 
-    pub(crate) fn notify_topic_name(&self, topic_name: &str, note: Arc<ErasedTopic>) {
+    pub fn notify_topic_name(&self, topic_name: &str, note: Arc<ErasedTopic>) {
         if let Some(ixs) = self.by_topic.get(topic_name) {
             for &i in ixs {
                 let _ = self.running[i].tx.send(Arc::clone(&note));
@@ -250,7 +274,7 @@ impl AdapterManager {
         }
     }
 
-    pub(crate) fn notify_label(&self, label: &str, note: Arc<ErasedTopic>) {
+    pub fn notify_label(&self, label: &str, note: Arc<ErasedTopic>) {
         if let Some(ixs) = self.by_label.get(label) {
             for &i in ixs {
                 let _ = self.running[i].tx.send(Arc::clone(&note));
@@ -261,7 +285,7 @@ impl AdapterManager {
     // ---- lifecycle with debounce ----
 
     /// Call when *any* target app launches.
-    pub(crate) fn on_application_did_launch(&mut self, cx: &Context) {
+    pub fn on_application_did_launch(&mut self, cx: &Context) {
         let was_zero = self.apps_up == 0;
         self.apps_up += 1;
         // if we had a pending stop, cancel it
@@ -272,7 +296,7 @@ impl AdapterManager {
     }
 
     /// Call when a target app terminates.
-    pub(crate) fn on_application_did_terminate(&mut self) {
+    pub fn on_application_did_terminate(&mut self) {
         if self.apps_up > 0 {
             self.apps_up -= 1;
         }
@@ -287,7 +311,7 @@ impl AdapterManager {
     }
 
     /// Drive deferred work; call this regularly from the runtime loop.
-    pub(crate) fn tick(&mut self) {
+    pub fn tick(&mut self) {
         if let Some(due) = self.app_stop_due {
             if Instant::now() >= due && self.apps_up == 0 {
                 self.stop_by_policy(StartPolicy::OnAppLaunch);
@@ -297,7 +321,7 @@ impl AdapterManager {
         }
     }
 
-    pub(crate) fn shutdown(mut self) {
+    pub fn shutdown(mut self) {
         // Stop everything
         for r in self.running.drain(..) {
             r.handle.shutdown();

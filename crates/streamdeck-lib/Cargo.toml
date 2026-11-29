@@ -1,0 +1,20 @@
+[package]
+name = "streamdeck-lib"
+description = "Framework for Elgato Stream Deck plugins over the Stream Deck WebSocket API."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+deck-core.workspace = true
+deck-input.workspace = true
+streamdeck-views-macros.workspace = true
+
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+websocket = { version = "0.27.1", default-features = false, features = ["sync"] }

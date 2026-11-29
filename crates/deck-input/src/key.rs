@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use crate::input::Modifiers;
+use crate::Modifiers;
 
 include!(concat!(env!("OUT_DIR"), "/key_enum.rs"));
 

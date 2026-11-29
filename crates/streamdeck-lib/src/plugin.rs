@@ -3,10 +3,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::actions::{ActionFactory, ActionId};
-use crate::adapters::Adapter;
-use crate::context::{Context, Extensions};
+use crate::context::{Context, Extensions, SdPlatform};
 use crate::hooks::AppHooks;
 use crate::sd_protocol::SdClient;
+use deck_core::{Adapter, Bus};
 
 /// The assembled plugin: actions, adapters, hooks, and extensions.
 #[derive(Default)]
@@ -96,9 +96,10 @@ impl Plugin {
         &self,
         sd: Arc<SdClient>,
         plugin_uuid: String,
-        bus: Arc<dyn crate::bus::Bus>,
+        bus: Arc<dyn Bus>,
     ) -> Context {
-        Context::new(sd, plugin_uuid, self.exts.clone(), bus)
+        let platform = Arc::new(SdPlatform::new(sd));
+        Context::new(plugin_uuid, self.exts.clone(), bus, platform)
     }
 
     // ----- accessors kept for runtime -----

@@ -1,9 +1,10 @@
 // actions.rs
 use std::sync::Arc;
 
+use deck_core::ErasedTopic;
+
 use crate::{
     context::Context,
-    events::ErasedTopic,
     sd_protocol::incoming::*,
     sdpi::{self, DataSourceRequest},
 };
@@ -87,10 +88,7 @@ pub(crate) fn did_receive_property_inspector_message_raw(
     }
 }
 
-/// Compile-time helper (NOT a supertrait) for type-safe targeting and factories.
-pub trait ActionStatic {
-    const ID: &'static str;
-}
+pub use deck_core::ActionStatic;
 
 /// Factory for action instances.
 #[derive(Clone)]

@@ -1,0 +1,19 @@
+[package]
+name = "deck-input"
+description = "Keyboard and mouse input simulation (combos, parser, Windows executor) with a deck-core adapter."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[dependencies]
+deck-core.workspace = true
+bitflags.workspace = true
+crossbeam-channel.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

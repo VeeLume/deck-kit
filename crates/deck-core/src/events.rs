@@ -1,5 +1,5 @@
-use crate::{adapters::StartPolicy, incoming::IncomingEvent, outgoing::OutgoingEvent};
-use std::{any::Any, marker::PhantomData, sync::Arc};
+use crate::adapters::StartPolicy;
+use std::{any::Any, marker::PhantomData};
 
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,20 +109,4 @@ impl std::fmt::Debug for ErasedTopic {
             .field("name", &self.name)
             .finish_non_exhaustive()
     }
-}
-
-pub(crate) enum RuntimeMsg {
-    Outgoing(OutgoingEvent),
-    Incoming(IncomingEvent),
-    Publish(Arc<ErasedTopic>),
-    ActionNotify {
-        target: ActionTarget,
-        event: Arc<ErasedTopic>,
-    },
-    AdapterNotify {
-        target: AdapterTarget,
-        event: Arc<ErasedTopic>,
-    },
-    Adapter(AdapterControl),
-    Exit,
 }

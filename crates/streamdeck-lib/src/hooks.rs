@@ -1,7 +1,8 @@
 // hooks.rs
+use deck_core::{AdapterControl, AdapterTarget, ErasedTopic};
+
 use crate::{
     context::Context,
-    events::{AdapterControl, AdapterTarget, ErasedTopic},
     incoming::{DeviceInfo, IncomingEvent},
     outgoing::OutgoingEvent,
 };

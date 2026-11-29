@@ -7,11 +7,12 @@ use std::{
     time::Duration,
 };
 
+use deck_core::{AdapterManager, AdapterTarget, StartPolicy};
+
 use crate::{
     action_manager::{ActionManager, dispatch},
-    adapters_manager::AdapterManager,
-    bus::Emitter,
-    events::{AdapterControl, AdapterTarget, RuntimeMsg},
+    bus::{Emitter, RuntimeMsg},
+    context::SdContextExt,
     hooks::AppHooks,
     incoming::IncomingEvent,
     launch::LaunchArgs,
@@ -167,7 +168,7 @@ fn run_inner(plugin: Plugin, args: LaunchArgs, url: &str) -> anyhow::Result<()> 
     let mut adapter_mgr = AdapterManager::new(plugin.adapters(), cx.bus());
 
     // Start adapters with Eager policy right away
-    adapter_mgr.start_by_policy(&cx, crate::adapters::StartPolicy::Eager);
+    adapter_mgr.start_by_policy(&cx, StartPolicy::Eager);
     // ---------- hooks + action manager ----------
     let hooks: AppHooks = plugin.hooks().clone();
     let mut mgr: ActionManager = ActionManager::new(plugin.actions().clone());
@@ -251,26 +252,7 @@ fn run_inner(plugin: Plugin, args: LaunchArgs, url: &str) -> anyhow::Result<()> 
                     // ---------- adapter control ----------
                     Ok(RuntimeMsg::Adapter(ctl)) => {
                         hooks.fire_adapter_control(&cx, &ctl);
-                        match ctl {
-                            AdapterControl::Start(target) => match target {
-                                AdapterTarget::All         => adapter_mgr.start_all(&cx),
-                                AdapterTarget::Policy(p)   => adapter_mgr.start_by_policy(&cx, p),
-                                AdapterTarget::Name(n)     => adapter_mgr.start_by_name(&cx, n),
-                                AdapterTarget::Label(l)    => adapter_mgr.start_by_label(&cx, l),
-                            },
-                            AdapterControl::Stop(target) => match target {
-                                AdapterTarget::All         => adapter_mgr.stop_all(),
-                                AdapterTarget::Policy(p)   => adapter_mgr.stop_by_policy(p),
-                                AdapterTarget::Name(n)     => adapter_mgr.stop_by_name(n),
-                                AdapterTarget::Label(l)    => adapter_mgr.stop_by_label(l),
-                            },
-                            AdapterControl::Restart(target) => match target {
-                                AdapterTarget::All         => adapter_mgr.restart_all(&cx),
-                                AdapterTarget::Policy(p)   => adapter_mgr.restart_by_policy(&cx, p),
-                                AdapterTarget::Name(n)     => adapter_mgr.restart_by_name(&cx, n),
-                                AdapterTarget::Label(l)    => adapter_mgr.restart_by_label(&cx, l),
-                            },
-                        }
+                        adapter_mgr.control(&cx, ctl);
                     }
 
                     // ---------- exit ----------

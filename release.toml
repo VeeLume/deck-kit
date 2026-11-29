@@ -1,6 +1,11 @@
-# don't publish to crates.io
+# Lockstep release for the whole workspace: one version, one commit, one tag.
+# don't publish to crates.io (consumed as a git dependency pinned to a tag)
 publish = false
-# create tags like v1.2.3
+# every crate shares [workspace.package].version
+shared-version = true
+# one release commit for all crates
+consolidate-commits = true
+# create tags like v1.2.3 (one tag for the workspace, not per crate)
 tag-name = "v{{version}}"
 # push commits and tags by default
 push = true

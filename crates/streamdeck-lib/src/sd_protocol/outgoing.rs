@@ -112,6 +112,25 @@ pub(crate) mod outgoing {
         ShowOk {
             context: String,
         },
+
+        SwitchToProfile {
+            context: String,
+            device: String,
+            #[view(flatten)]
+            payload: SwitchToProfilePayload,
+        },
+    }
+
+    /// Payload for `switchToProfile`. Plugins may only switch to profiles
+    /// bundled in their manifest; `profile` must match the manifest `Name`.
+    #[derive(Debug, Clone, Serialize)]
+    pub struct SwitchToProfilePayload {
+        /// Bundled profile name; omitted switches back to the previous profile.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        /// Zero-based page; omitted shows the page that was last visible.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub page: Option<u32>,
     }
 
     #[derive(Debug, Clone, Serialize)]

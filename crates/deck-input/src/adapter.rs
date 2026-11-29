@@ -8,14 +8,14 @@ use std::time::Duration;
 use crossbeam_channel::Receiver;
 use tracing::{debug, error, trace, warn};
 
-use crate::adapters::{Adapter, AdapterError, AdapterHandle, AdapterResult, StartPolicy};
-use crate::bus::Bus;
-use crate::context::Context;
-use crate::events::{ErasedTopic, TopicId};
+use deck_core::{
+    Adapter, AdapterError, AdapterHandle, AdapterResult, Bus, Context, ErasedTopic, StartPolicy,
+    TopicId,
+};
 
-use super::combo::InputCombo;
-use super::executor::{DefaultExecutor, InputExecutor};
-use super::parser::{DefaultInputParser, InputParser};
+use crate::combo::InputCombo;
+use crate::executor::{DefaultExecutor, InputExecutor};
+use crate::parser::{DefaultInputParser, InputParser};
 
 // ─── Topic IDs ───────────────────────────────────────────────────────────────
 

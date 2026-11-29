@@ -1,10 +1,11 @@
 // action_manager.rs
 use std::{collections::HashMap, sync::Arc};
 
+use deck_core::{ActionTarget, ErasedTopic};
+
 use crate::{
     actions::{Action, ActionFactory, ActionId},
     context::Context,
-    events::{ActionTarget, ErasedTopic},
     plugin::Plugin,
     sd_protocol::incoming::{IncomingEvent, views},
 };
@@ -115,6 +116,7 @@ impl ActionManager {
                     }
                 }
             }
+            other => tracing::warn!(?other, "unsupported ActionTarget; notify dropped"),
         }
     }
 

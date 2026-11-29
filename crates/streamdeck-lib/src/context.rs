@@ -1,12 +1,10 @@
-// lib/context.rs
-use std::{
-    any::{Any, TypeId},
-    collections::HashMap,
-    sync::{Arc, RwLock},
-};
+// context.rs — Stream Deck access on the shared `deck_core::Context`.
+use std::sync::{Arc, RwLock};
 
 use serde_json::{Map, Value};
 use tracing::error;
+
+pub use deck_core::{Context, Extensions};
 
 use crate::sd_protocol::SdClient;
 
@@ -197,124 +195,53 @@ impl GlobalSettings {
 }
 
 // ======================================
-// Type-safe extension registry (plugins)
+// Stream Deck handle on the shared Context
 // ======================================
 
-/// A type-indexed store for plugin-specific shared state.
-/// Insert once; fetch anywhere by concrete type.
-#[derive(Clone, Default)]
-pub struct Extensions(pub Arc<RwLock<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>>);
+/// What the Stream Deck runtime stores as the `deck_core::Context` platform handle.
+pub(crate) struct SdPlatform {
+    pub(crate) sd: Arc<SdClient>,
+    pub(crate) globals: GlobalSettings,
+}
 
-impl Extensions {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Provide a typed extension (e.g., `TemplateStore`, `ActiveChar`, `BindingsStore`).
-    pub fn provide<T>(&self, value: Arc<T>) -> &Self
-    where
-        T: Send + Sync + 'static,
-    {
-        if let Ok(mut w) = self.0.write() {
-            w.insert(TypeId::of::<T>(), value);
-        }
-        self
-    }
-
-    /// Fetch a typed extension. Returns `None` if not registered.
-    pub fn get<T>(&self) -> Option<Arc<T>>
-    where
-        T: Send + Sync + 'static,
-    {
-        self.0
-            .read()
-            .ok()
-            .and_then(|m| m.get(&TypeId::of::<T>()).cloned())
-            .and_then(|arc_any| arc_any.downcast::<T>().ok())
-    }
-
-    pub fn require<T>(&self) -> Arc<T>
-    where
-        T: Send + Sync + 'static,
-    {
-        self.get::<T>().unwrap_or_else(|| {
-            panic!(
-                "Extensions: missing required extension {}",
-                std::any::type_name::<T>()
-            )
-        })
+impl SdPlatform {
+    pub(crate) fn new(sd: Arc<SdClient>) -> Self {
+        let globals = GlobalSettings::new(Arc::clone(&sd));
+        Self { sd, globals }
     }
 }
 
-// ======================
-// Context handed around
-// ======================
+/// Stream Deck access on [`Context`]: `cx.sd()`, `cx.globals()`, `cx.sdpi()`.
+///
+/// In the prelude, so existing plugin code keeps calling these as before. Panics only if
+/// called on a context that the Stream Deck runtime did not create (e.g. a Macro Deck one).
+pub trait SdContextExt {
+    fn sd(&self) -> &SdClient;
+    fn globals(&self) -> GlobalSettings;
+    fn sdpi(&self) -> Sdpi<'_>;
+}
 
-#[derive(Clone)]
-pub struct Context {
-    sd: Arc<SdClient>,
-    plugin_uuid: String,
-    globals: GlobalSettings,
-    exts: Extensions,
-    bus: Arc<dyn crate::bus::Bus>,
+impl SdContextExt for Context {
+    fn sd(&self) -> &SdClient {
+        &sd_platform(self).sd
+    }
+    fn globals(&self) -> GlobalSettings {
+        sd_platform(self).globals.clone()
+    }
+    fn sdpi(&self) -> Sdpi<'_> {
+        Sdpi { cx: self }
+    }
+}
+
+fn sd_platform(cx: &Context) -> &SdPlatform {
+    cx.platform::<SdPlatform>().expect(
+        "not a Stream Deck context: cx.sd()/globals()/sdpi() need the streamdeck-lib runtime",
+    )
 }
 
 #[derive(Clone)]
 pub struct Sdpi<'a> {
     cx: &'a Context,
-}
-
-impl Context {
-    pub fn new(
-        sd: Arc<SdClient>,
-        plugin_uuid: String,
-        exts: Extensions,
-        bus: Arc<dyn crate::bus::Bus>,
-    ) -> Self {
-        let globals = GlobalSettings::new(Arc::clone(&sd));
-        Self {
-            sd,
-            plugin_uuid,
-            globals,
-            exts,
-            bus,
-        }
-    }
-
-    pub fn sd(&self) -> &SdClient {
-        &self.sd
-    }
-    pub fn bus(&self) -> Arc<dyn crate::bus::Bus> {
-        Arc::clone(&self.bus)
-    }
-    pub fn uuid(&self) -> &str {
-        &self.plugin_uuid
-    }
-    pub fn globals(&self) -> GlobalSettings {
-        self.globals.clone()
-    }
-    pub fn exts(&self) -> Extensions {
-        self.exts.clone()
-    }
-
-    pub fn try_ext<T>(&self) -> Option<Arc<T>>
-    where
-        T: Send + Sync + 'static,
-    {
-        self.exts.get::<T>()
-    }
-
-    pub fn sdpi(&self) -> Sdpi<'_> {
-        Sdpi { cx: self }
-    }
-}
-
-impl std::fmt::Debug for Context {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Context")
-            .field("plugin_uuid", &self.plugin_uuid)
-            .finish()
-    }
 }
 
 impl<'a> Sdpi<'a> {

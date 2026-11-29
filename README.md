@@ -14,23 +14,23 @@
 
 <!-- <br /> -->
 <div align="center">
-  <!-- <a href="https://github.com/veelume/streamdeck-lib">
+  <!-- <a href="https://github.com/veelume/deck-kit">
     <img src="images/logo.png" alt="Logo" width="80" height="80">
   </a> -->
 
-<h3 align="center">streamdeck-lib</h3>
+<h3 align="center">deck-kit</h3>
 
   <p align="center">
-    A Rust library for building Elgato Stream Deck plugins
+    Rust libraries for building Elgato Stream Deck and Macro Deck 3 plugins
     <br />
-    <a href="https://github.com/veelume/streamdeck-lib"><strong>Explore the docs »</strong></a>
+    <a href="https://github.com/veelume/deck-kit"><strong>Explore the docs »</strong></a>
     <br />
     <br />
-    <a href="https://github.com/veelume/streamdeck-lib">View Demo</a>
+    <a href="https://github.com/veelume/deck-kit">View Demo</a>
     &middot;
-    <a href="https://github.com/veelume/streamdeck-lib/issues/new?labels=bug&template=bug-report---.md">Report Bug</a>
+    <a href="https://github.com/veelume/deck-kit/issues/new?labels=bug&template=bug-report---.md">Report Bug</a>
     &middot;
-    <a href="https://github.com/veelume/streamdeck-lib/issues/new?labels=enhancement&template=feature-request---.md">Request Feature</a>
+    <a href="https://github.com/veelume/deck-kit/issues/new?labels=enhancement&template=feature-request---.md">Request Feature</a>
   </p>
 </div>
 
@@ -67,6 +67,17 @@
 
 <!-- [![Product Screenshot][product-screenshot]](https://example.com) -->
 
+**deck-kit** is a Rust workspace for deck-controller plugins:
+
+| Crate | What it is |
+|-------|-----------|
+| `streamdeck-lib` | Framework for Elgato Stream Deck plugins (this README's main subject) |
+| `macrodeck-lib` | Runtime for out-of-process Macro Deck 3 plugins (early: `actions` kind) |
+| `deck-core` | Platform-neutral topics, bus, adapters, extensions, `Context`, logging |
+| `deck-input` | Keyboard/mouse input simulation |
+
+Plugins depend only on the platform crate; `deck-core` and `deck-input` come through its re-exports.
+
 **streamdeck-lib** is a Rust library to simplify writing Elgato Stream Deck plugins.
 It provides a structured runtime, typed events, and a cross-platform input system (with Windows `SendInput` support).
 
@@ -100,7 +111,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-streamdeck-lib = { git = "https://github.com/veelume/streamdeck-lib" }
+streamdeck-lib = { git = "https://github.com/veelume/deck-kit", tag = "v0.6.0" }
 ```
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
@@ -676,7 +687,7 @@ fn main() -> anyhow::Result<()> {
 
 ## Roadmap
 
-See the [open issues](https://github.com/veelume/streamdeck-lib/issues) for the full roadmap.
+See the [open issues](https://github.com/veelume/deck-kit/issues) for the full roadmap.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -708,7 +719,7 @@ See [`LICENSE-MIT`](LICENSE-MIT) and [`LICENSE-APACHE`](LICENSE-APACHE).
 
 ## Contact
 
-Project Link: [https://github.com/veelume/streamdeck-lib](https://github.com/veelume/streamdeck-lib)
+Project Link: [https://github.com/veelume/deck-kit](https://github.com/veelume/deck-kit)
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -723,16 +734,16 @@ Project Link: [https://github.com/veelume/streamdeck-lib](https://github.com/vee
 
 <!-- MARKDOWN LINKS & IMAGES -->
 
-[contributors-shield]: https://img.shields.io/github/contributors/veelume/streamdeck-lib.svg?style=for-the-badge
-[contributors-url]: https://github.com/veelume/streamdeck-lib/graphs/contributors
-[forks-shield]: https://img.shields.io/github/forks/veelume/streamdeck-lib.svg?style=for-the-badge
-[forks-url]: https://github.com/veelume/streamdeck-lib/network/members
-[stars-shield]: https://img.shields.io/github/stars/veelume/streamdeck-lib.svg?style=for-the-badge
-[stars-url]: https://github.com/veelume/streamdeck-lib/stargazers
-[issues-shield]: https://img.shields.io/github/issues/veelume/streamdeck-lib.svg?style=for-the-badge
-[issues-url]: https://github.com/veelume/streamdeck-lib/issues
-[license-shield]: https://img.shields.io/github/license/veelume/streamdeck-lib.svg?style=for-the-badge
-[license-url]: https://github.com/veelume/streamdeck-lib/blob/main/LICENSE-MIT
+[contributors-shield]: https://img.shields.io/github/contributors/veelume/deck-kit.svg?style=for-the-badge
+[contributors-url]: https://github.com/veelume/deck-kit/graphs/contributors
+[forks-shield]: https://img.shields.io/github/forks/veelume/deck-kit.svg?style=for-the-badge
+[forks-url]: https://github.com/veelume/deck-kit/network/members
+[stars-shield]: https://img.shields.io/github/stars/veelume/deck-kit.svg?style=for-the-badge
+[stars-url]: https://github.com/veelume/deck-kit/stargazers
+[issues-shield]: https://img.shields.io/github/issues/veelume/deck-kit.svg?style=for-the-badge
+[issues-url]: https://github.com/veelume/deck-kit/issues
+[license-shield]: https://img.shields.io/github/license/veelume/deck-kit.svg?style=for-the-badge
+[license-url]: https://github.com/veelume/deck-kit/blob/main/LICENSE-MIT
 [linkedin-shield]: https://img.shields.io/badge/-LinkedIn-black.svg?style=for-the-badge&logo=linkedin&colorB=555
 [linkedin-url]: https://linkedin.com/in/yourlinkedin
 [product-screenshot]: images/screenshot.png
