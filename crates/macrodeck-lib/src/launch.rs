@@ -1,9 +1,9 @@
-//! Launch configuration from the supervisor-injected environment.
+//! Entry point and launch configuration (from the supervisor-injected environment).
 
 use anyhow::{Context as _, bail};
 use std::net::SocketAddr;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Managed,
     SelfRegistering,
@@ -64,4 +64,25 @@ impl LaunchConfig {
             host_pid: var("MACRO_DECK_PLUGIN_HOST_PROCESS_ID").and_then(|p| p.parse().ok()),
         })
     }
+}
+
+/// Batteries-included entrypoint for binaries: reads the launch environment, starts the
+/// runtime and blocks until the session ends (supervisor stop, fatal protocol error, or
+/// the host process exiting).
+///
+/// ```no_run
+/// use macrodeck_lib::prelude::*;
+///
+/// fn main() -> anyhow::Result<()> {
+///     let _guard = init("com.example.myplugin");
+///     run_plugin(Plugin::new().identity("My plugin", env!("CARGO_PKG_VERSION")))
+/// }
+/// ```
+pub fn run_plugin(plugin: crate::plugin::Plugin) -> anyhow::Result<()> {
+    tracing::info!("macrodeck-lib v{}", env!("CARGO_PKG_VERSION"));
+    let cfg = LaunchConfig::from_env()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(crate::runtime::run(plugin, cfg))
 }

@@ -1,5 +1,6 @@
 //! Wire types for the Macro Deck 3 plugin protocol (family `macrodeck.plugin.v1`).
-//! Only the subset the spike needs; the authoritative shapes are asyncapi.yaml / openapi.yaml.
+//! Only the subset this crate uses; the authoritative shapes are the host's
+//! asyncapi.yaml / openapi.yaml.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -100,6 +101,7 @@ pub mod codes {
     pub const INVALID_PAYLOAD: &str = "INVALID_PAYLOAD";
     pub const SESSION_NOT_RESUMABLE: &str = "SESSION_NOT_RESUMABLE";
     pub const CAPABILITY_UNSUPPORTED: &str = "CAPABILITY_UNSUPPORTED";
+    pub const CAPABILITY_UNAVAILABLE: &str = "CAPABILITY_UNAVAILABLE";
     pub const TIMEOUT: &str = "TIMEOUT";
     pub const CANCELLED: &str = "CANCELLED";
     pub const INTERNAL_ERROR: &str = "INTERNAL_ERROR";

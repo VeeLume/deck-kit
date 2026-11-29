@@ -7,12 +7,12 @@ This file provides guidance to Claude Code (claude.ai/code) and other coding age
 **deck-kit** is a Rust workspace for building deck-controller plugins. It holds a platform-neutral core and one framework crate per host application:
 
 - **`streamdeck-lib`** — Elgato Stream Deck plugins over the Stream Deck WebSocket API. A plugin runs as a **child process of the Stream Deck application** on **Windows**, communicating over a local WebSocket.
-- **`macrodeck-lib`** — Macro Deck 3 plugins over the out-of-process `macrodeck.plugin.v1` protocol (HTTP bootstrap + WebSocket). Early: `actions` kind only, passes the official `macrodeck-plugin test` conformance suite, not yet built on `deck-core`.
+- **`macrodeck-lib`** — Macro Deck 3 plugins over the out-of-process `macrodeck.plugin.v1` protocol (HTTP bootstrap + WebSocket). Built on `deck-core` like `streamdeck-lib`; `actions` kind so far; passes the official `macrodeck-plugin test` conformance suite.
 
 This file documents two things:
 
 - **Working *on* the framework** — the workspace layout and public surface (the next section).
-- **Building a Stream Deck plugin *with* the framework** — the plugin-author guide (everything from "Building a plugin" onward). Plugins built on this lib pull these conventions in via a `CLAUDE.local.md` `@import`, so this is the single source of truth for how a plugin is structured.
+- **Building a plugin *with* the framework** — the Stream Deck plugin-author guide ("Building a plugin" onward) and the Macro Deck differences ("Building a Macro Deck plugin"). Plugins built on this lib pull these conventions in via a `CLAUDE.local.md` `@import`, so this is the single source of truth for how a plugin is structured.
 
 ---
 
@@ -24,7 +24,7 @@ This file documents two things:
 | `crates/deck-input` | Keyboard/mouse simulation (`InputCombo`, `Key`, `Modifiers`, parser, Windows executor) + `InputAdapter` / `InputBusExt`. `build.rs` generates the `Key` enum (scan codes). | `deck-core` |
 | `crates/streamdeck-lib` | Stream Deck protocol (`SdClient`, `incoming`/`outgoing`), per-key `Action` trait + `ActionFactory`, action manager, threaded runtime, launch args, PI datasource helpers, `GlobalSettings`, hooks | `deck-core`, `deck-input`, `streamdeck-views-macros` |
 | `crates/streamdeck-views-macros` | Proc macros (`simple_action_factory!`, `#[view]` for protocol enums) | — |
-| `crates/macrodeck-lib` | Macro Deck 3 runtime (tokio): session bootstrap, WebSocket envelope, correlation, cancel/deadline, reconnect + resume, `/_macrodeck/*` health routes, host-process watch; `actions` capability. Examples: `hello_plugin` + scripted `mock_host`. | — (deck-core integration pending) |
+| `crates/macrodeck-lib` | Macro Deck 3: `Action` trait (`actions` kind), `Plugin` builder, `MdClient` (`host.invoke`), `MdContextExt`, hooks, runtime thread + tokio session (bootstrap, WebSocket, reconnect/resume, health routes, host-process watch). Examples: `hello_plugin` + scripted `mock_host`. | `deck-core`, `deck-input` |
 
 **Rules for the split:**
 
@@ -51,6 +51,45 @@ This file documents two things:
 `streamdeck_lib::input` is a re-export of `deck-input`, so `streamdeck_lib::input::{InputCombo, InputBusExt, …}` paths are unchanged. The crate root additionally re-exports `ActionTarget`, `AdapterTarget`, `AdapterControl`, `HookFn`, `Sdpi`, `LaunchArgs`, `parse_from`.
 
 **streamdeck-lib internal modules:** `plugin` (builder), `actions`, `action_manager` (per-key instances), `bus` (`Emitter` + `RuntimeMsg`, the Stream Deck `Bus` impl), `context` (`GlobalSettings`, `SdContextExt`, `Sdpi`), `hooks`, `sd_protocol`, `sdpi`, `launch`, `runtime`.
+
+---
+
+## macrodeck-lib architecture
+
+Same shape as `streamdeck-lib`, so the two read alike:
+
+| streamdeck-lib | macrodeck-lib | Notes |
+|---|---|---|
+| `Plugin` | `Plugin` (+ `.identity(name, version)`) | same builder methods: `add_action`, `add_adapter`, `add_extension`, `set_hooks` |
+| `Action` (per-key instance, `&mut self`) | `Action` (one shared object per type, `&self`, `Send + Sync`) | no per-key instances on Macro Deck: `definition()` + `execute(cx, req) -> ActionResult` |
+| `action_manager` | `action_registry` (internal) | declare / describe / lookup / topic fan-out |
+| `SdClient`, `sd_protocol::{incoming, outgoing}` | `MdClient`, `md_protocol::wire` | `MdClient::invoke(api, op, args)` covers every host API; typed helpers on top (`notify`, `desktop_notification`) |
+| `SdContextExt` (`cx.sd()`, `cx.globals()`, `cx.sdpi()`) | `MdContextExt` (`cx.md()`, `cx.data_dir()`, `cx.is_managed()`) | both on the shared `deck_core::Context` |
+| PI HTML + `sdpi` datasources | `ActionDefinition` + `Param` builders | the host renders the configuration form |
+| `bus` (`Emitter`, `RuntimeMsg`) | `bus` (`Emitter`, `RuntimeMsg`) | Macro Deck's `RuntimeMsg` carries session events and `host.state` pushes instead of SD in/out events |
+| `hooks` (`AppHooks`, SD `HookEvent`) | `hooks` (`AppHooks`, MD `HookEvent`) | `Init`, `Exit`, `SessionOpened`, `SessionLost`, `HostState { api, data }`, runtime mirrors |
+| `launch::run_plugin` (CLI args) | `launch::run_plugin` (supervisor env vars) | both block until the plugin should stop |
+| `runtime` (one thread + WebSocket reader) | `runtime` (runtime thread) + `session` (tokio) | see threading below |
+
+**Threading.** The *runtime thread* owns hooks, action notify fan-out and the `AdapterManager`, draining the single `RuntimeMsg` channel the bus writes to. That's exactly the streamdeck-lib model, so hooks and `on_notify` never race each other. The *session* runs on a private tokio runtime: HTTP bootstrap, the WebSocket, reconnect/resume, the `/_macrodeck/*` routes and capability dispatch. Each `execute` runs on tokio's blocking pool (at most 32 at once), so handlers are plain blocking code and can call `cx.md().invoke(..)` synchronously. *Adapters* run on their own threads, as on Stream Deck. Plugin code never sees `async`.
+
+**Rules:**
+
+- `MdClient` calls block. Call them from action handlers, hooks or adapter threads, never from inside an async task.
+- Honour `req.cancel` in long handlers: `req.cancel.wait(dur)` sleeps and wakes early on cancel; `is_cancelled()` polls. The runtime answers `CANCELLED`/`TIMEOUT` itself, and a handler's late result is discarded.
+- `StartPolicy::OnAppLaunch` adapters do not auto-start (Macro Deck has no monitored-application signal); start them with `bus.adapter(AdapterControl::Start(..))`.
+- `ActionTarget::Context` is unsupported (no per-key contexts); use `All` or `Id`.
+- Keep `.identity(..)` equal to `manifest.json` `name`/`version`: the conformance suite compares them with `/_macrodeck/info`.
+- New capability kinds go in `session::invoke` (dispatch by `kind`/`operation`) with their public trait next to `actions`, never as ad-hoc JSON in plugin code.
+
+**Testing a Macro Deck plugin:**
+
+```bash
+cargo build -p macrodeck-lib --examples
+cargo run -p macrodeck-lib --example mock_host -- target/debug/examples/hello_plugin.exe   # scripted host, 24 checks
+# official suite (needs `dotnet tool install --global MacroDeck.Plugin.Cli`); manifest.json next to the exe:
+macrodeck-plugin test --executable <absolute path to hello_plugin.exe>
+```
 
 ---
 
@@ -389,6 +428,55 @@ cx.sd().set_image_b64(ctx_id, canvas.finish().to_base64()?);
 | `serde` / `serde_json` | Settings serialization |
 | `tracing` | Structured logging |
 | `base64` | Data-URL encoding for rendered icons |
+
+---
+
+## Building a Macro Deck plugin
+
+Same layout as a Stream Deck plugin (`src/actions/`, `src/adapters/`, `src/state/`, `src/topics.rs`); adapters, state and topics are written exactly as above and work on both platforms. What differs is the action and the entry point:
+
+```rust
+use macrodeck_lib::prelude::*;
+use std::sync::Arc;
+
+const PLUGIN_ID: &str = "com.example.myplugin";
+
+#[derive(Default)]
+pub struct Toggle;
+
+impl ActionStatic for Toggle {
+    const ID: &'static str = "toggle";          // local id; Macro Deck qualifies it with the plugin id
+}
+
+impl Action for Toggle {
+    fn id(&self) -> &str { Self::ID }
+
+    fn definition(&self) -> ActionDefinition {
+        ActionDefinition::new("Toggle light")
+            .param(Param::text("light", "Light").required())
+            .param(Param::slider("brightness", "Brightness", 0.0, 100.0).default_value(100))
+    }
+
+    fn execute(&self, cx: &Context, req: &ExecuteRequest) -> ActionResult {
+        let Some(light) = req.str_param("light") else {
+            return ActionResult::failed("No light selected");
+        };
+        // ... do the work; call the host if needed:
+        cx.md().notify("Light", format!("Toggled {light}")).into()
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    let _guard = init(PLUGIN_ID);
+    let plugin = Plugin::new()
+        .identity("My plugin", env!("CARGO_PKG_VERSION"))
+        .add_action(Toggle)
+        .add_extension(Arc::new(MyStore::new()));
+    run_plugin(plugin)
+}
+```
+
+The plugin is an executable named in `manifest.json` `entrypoints` (self-contained, no `runtime` field); the host injects `MACRO_DECK_PLUGIN_*` variables when it launches it. Action local ids are plain ids (`toggle`), not `PLUGIN_ID`-prefixed.
 
 ---
 

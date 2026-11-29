@@ -1,0 +1,92 @@
+// plugin.rs — the `Plugin` builder, mirroring streamdeck-lib's.
+
+use deck_core::{Adapter, Extensions};
+use std::sync::Arc;
+
+use crate::actions::Action;
+use crate::hooks::AppHooks;
+
+/// The assembled plugin: actions, adapters, hooks, and extensions.
+pub struct Plugin {
+    pub(crate) name: Option<String>,
+    pub(crate) version: String,
+    pub(crate) actions: Vec<Arc<dyn Action>>,
+    pub(crate) adapters: Vec<Arc<dyn Adapter + Send + Sync>>,
+    pub(crate) exts: Extensions,
+    pub(crate) hooks: AppHooks,
+}
+
+impl Default for Plugin {
+    fn default() -> Self {
+        Self {
+            name: None,
+            version: "0.0.0".into(),
+            actions: vec![],
+            adapters: vec![],
+            exts: Extensions::new(),
+            hooks: AppHooks::new(),
+        }
+    }
+}
+
+impl Plugin {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Name and version the plugin reports to the host and on `/_macrodeck/info`. Keep them
+    /// equal to `manifest.json` (`env!("CARGO_PKG_VERSION")` for the version).
+    pub fn identity(mut self, name: impl Into<String>, version: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self.version = version.into();
+        self
+    }
+
+    /// Add an action type (chainable).
+    pub fn add_action<A: Action>(mut self, a: A) -> Self {
+        self.actions.push(Arc::new(a));
+        self
+    }
+
+    /// Add an action you already hold in an Arc (chainable).
+    pub fn add_action_arc(mut self, a: Arc<dyn Action>) -> Self {
+        self.actions.push(a);
+        self
+    }
+
+    /// Add an adapter by value (chainable).
+    pub fn add_adapter<A>(mut self, a: A) -> Self
+    where
+        A: Adapter + Send + Sync + 'static,
+    {
+        self.adapters.push(Arc::new(a));
+        self
+    }
+
+    /// Add an adapter you already have in an Arc (chainable).
+    pub fn add_adapter_arc(mut self, a: Arc<dyn Adapter + Send + Sync>) -> Self {
+        self.adapters.push(a);
+        self
+    }
+
+    /// Register a typed extension (chainable).
+    pub fn add_extension<T>(self, value: Arc<T>) -> Self
+    where
+        T: Send + Sync + 'static,
+    {
+        self.exts.provide::<T>(value);
+        self
+    }
+
+    /// Replace the entire Extensions set (chainable).
+    pub fn set_extensions(mut self, exts: Extensions) -> Self {
+        self.exts = exts;
+        self
+    }
+
+    /// Provide configured hooks (chainable).
+    pub fn set_hooks(mut self, hooks: AppHooks) -> Self {
+        self.hooks = hooks;
+        self
+    }
+}

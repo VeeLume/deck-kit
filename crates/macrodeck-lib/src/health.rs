@@ -76,7 +76,7 @@ async fn info_route(State((s, i)): State<S>) -> impl IntoResponse {
         "version": i.version,
         "mode": i.mode,
         "sdkVersion": concat!("macrodeck-lib/", env!("CARGO_PKG_VERSION")),
-        "protocolVersion": if v == 0 { crate::protocol::MAX_VERSION } else { v },
+        "protocolVersion": if v == 0 { crate::md_protocol::wire::MAX_VERSION } else { v },
     }))
 }
 
