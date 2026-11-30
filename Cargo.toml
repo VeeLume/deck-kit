@@ -8,6 +8,7 @@ members = [
     "crates/streamdeck-views-macros",
     "crates/macrodeck-lib",
     "crates/macrodeck-macros",
+    "examples/hello-shared",
 ]
 
 # Lockstep versioning: every crate shares one version and one `v<version>` tag.
@@ -24,6 +25,7 @@ deck-input = { path = "crates/deck-input" }
 deck-macros = { path = "crates/deck-macros" }
 macrodeck-macros = { path = "crates/macrodeck-macros" }
 streamdeck-views-macros = { path = "crates/streamdeck-views-macros" }
+hello-shared = { path = "examples/hello-shared" }
 
 anyhow = "1.0.99"
 bitflags = "2"

@@ -18,3 +18,7 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 websocket = { version = "0.27.1", default-features = false, features = ["sync"] }
+
+[dev-dependencies]
+# The platform-neutral half of the hello example (examples/hello-shared).
+hello-shared.workspace = true

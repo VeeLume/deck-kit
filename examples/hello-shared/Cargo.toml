@@ -1,0 +1,19 @@
+[package]
+name = "hello-shared"
+description = "Example: the platform-neutral half of the hello plugin, used by both the Stream Deck and the Macro Deck example."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Code shared by a Stream Deck and a Macro Deck plugin depends on `deck-core` only: it
+# cannot reach either platform, so whatever compiles here runs on both. A plugin outside
+# this workspace takes `deck-core` from the same git tag as its platform crates, so cargo
+# builds one copy of it.
+[dependencies]
+deck-core.workspace = true
+crossbeam-channel.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

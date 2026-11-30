@@ -10,729 +10,516 @@
 [![Issues][issues-shield]][issues-url]
 [![project\_license][license-shield]][license-url]
 
-<!-- PROJECT LOGO -->
-
-<!-- <br /> -->
 <div align="center">
-  <!-- <a href="https://github.com/veelume/deck-kit">
-    <img src="images/logo.png" alt="Logo" width="80" height="80">
-  </a> -->
 
 <h3 align="center">deck-kit</h3>
 
   <p align="center">
     Rust libraries for building Elgato Stream Deck and Macro Deck 3 plugins
     <br />
-    <a href="https://github.com/veelume/deck-kit"><strong>Explore the docs »</strong></a>
-    <br />
-    <br />
-    <a href="https://github.com/veelume/deck-kit">View Demo</a>
-    &middot;
     <a href="https://github.com/veelume/deck-kit/issues/new?labels=bug&template=bug-report---.md">Report Bug</a>
     &middot;
     <a href="https://github.com/veelume/deck-kit/issues/new?labels=enhancement&template=feature-request---.md">Request Feature</a>
   </p>
 </div>
 
-<!-- TABLE OF CONTENTS -->
-
 <details>
   <summary>Table of Contents</summary>
   <ol>
-    <li>
-      <a href="#about-the-project">About The Project</a>
-      <!-- <ul>
-        <li><a href="#built-with">Built With</a></li>
-      </ul> -->
-    </li>
-    <li>
-      <a href="#getting-started">Getting Started</a>
-      <ul>
-        <li><a href="#prerequisites">Prerequisites</a></li>
-        <li><a href="#installation">Installation</a></li>
-      </ul>
-    </li>
-    <li><a href="#usage">Usage</a></li>
-    <li><a href="#roadmap">Roadmap</a></li>
+    <li><a href="#about-the-project">About the project</a></li>
+    <li><a href="#getting-started">Getting started</a></li>
+    <li><a href="#shared-and-platform-code">Shared and platform code</a></li>
+    <li><a href="#examples">Examples</a></li>
+    <li><a href="#shared-building-blocks">Shared building blocks</a></li>
+    <li><a href="#stream-deck">Stream Deck</a></li>
+    <li><a href="#macro-deck">Macro Deck</a></li>
+    <li><a href="#one-plugin-both-platforms">One plugin, both platforms</a></li>
     <li><a href="#contributing">Contributing</a></li>
     <li><a href="#license">License</a></li>
-    <li><a href="#contact">Contact</a></li>
-    <li><a href="#acknowledgments">Acknowledgments</a></li>
   </ol>
 </details>
 
-<!-- ABOUT THE PROJECT -->
+## About the project
 
-## About The Project
-
-<!-- [![Product Screenshot][product-screenshot]](https://example.com) -->
-
-**deck-kit** is a Rust workspace for deck-controller plugins:
+**deck-kit** is a Rust workspace for deck-controller plugins: a platform-neutral core
+and one framework crate per host application.
 
 | Crate | What it is |
 |-------|-----------|
-| `streamdeck-lib` | Framework for Elgato Stream Deck plugins (this README's main subject) |
-| `macrodeck-lib` | Framework for out-of-process Macro Deck 3 plugins, same shape as `streamdeck-lib` (`actions` kind: execute, dynamic options, button state and icon; `variables` and `events` kinds; setup flows and their stored config; the plugin icon; logs forwarded to the host); plain threads, no async runtime |
-| `deck-core` | Platform-neutral topics, bus, adapters, extensions, `Context`, typed settings, the shared runtime core, logging |
-| `deck-input` | Keyboard/mouse input simulation |
+| `streamdeck-lib` | Elgato Stream Deck plugins over the Stream Deck WebSocket API |
+| `macrodeck-lib` | Macro Deck 3 plugins over the out-of-process `macrodeck.plugin.v1` protocol: actions (execute, dynamic options, button state and icon), variables, events, setup flows and their stored config, the plugin icon, hardware devices and their layouts, logs forwarded to the host. Passes the official `macrodeck-plugin test` conformance suite |
+| `deck-core` | Platform-neutral: topics, the bus, adapters, extensions, the shared `Context`, typed settings, the shared runtime core, logging |
+| `deck-input` | Keyboard and mouse input simulation (Windows `SendInput`) and its adapter |
+| `deck-macros`, `macrodeck-macros`, `streamdeck-views-macros` | Proc macros behind `#[derive(ActionSettings)]`, `#[derive(ActionParams)]` and the Stream Deck protocol views |
 
-Plugins depend only on the platform crate; `deck-core` and `deck-input` come through its re-exports.
-
-**streamdeck-lib** is a Rust library to simplify writing Elgato Stream Deck plugins.
-It provides a structured runtime, typed events, and a cross-platform input system (with Windows `SendInput` support).
-
-Key features:
-
-* Typed Stream Deck event handling (`serde`-powered)
-* Plugin lifecycle management (actions, adapters, hooks)
-* Keyboard and mouse input synthesis
-* Global + per-action hooks
-* Custom background code with adapters
+Plain threads throughout, no async runtime. Windows only: plugins run as child processes
+of the Stream Deck or Macro Deck application on Windows.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
-<!-- ### Built With
-
-* [![Rust][Rust-shield]][Rust-url]
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p> -->
-
-<!-- GETTING STARTED -->
-
-## Getting Started
+## Getting started
 
 ### Prerequisites
 
-* [Rust](https://www.rust-lang.org/tools/install) (edition 2024+)
+* [Rust](https://www.rust-lang.org/tools/install) (edition 2024)
+* Windows
 
 ### Installation
 
-Add to your `Cargo.toml`:
+The crates are git dependencies pinned to a tag. Depend on the platform crate only;
+`deck-core` and `deck-input` come through its re-exports.
 
 ```toml
 [dependencies]
-streamdeck-lib = { git = "https://github.com/veelume/deck-kit", tag = "v0.6.0" }
+# a Stream Deck plugin
+streamdeck-lib = { git = "https://github.com/veelume/deck-kit", tag = "v0.7.0" }
+# or a Macro Deck plugin
+macrodeck-lib = { git = "https://github.com/veelume/deck-kit", tag = "v0.7.0" }
 ```
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
-<!-- USAGE EXAMPLES -->
+## Shared and platform code
 
-## Usage
+A plugin has the same four parts on both platforms. Three of them are `deck-core` and
+identical on both; what differs is the **action** and how the plugin talks to its host.
 
-### Minimal Plugin
+| Part | Shared (`deck-core`) | Stream Deck (`streamdeck-lib`) | Macro Deck (`macrodeck-lib`) |
+|------|----------------------|--------------------------------|------------------------------|
+| Topics (pub/sub) | `TopicId`, `ErasedTopic`, `Bus`, `BusTyped` | | |
+| Adapters (background threads) | `Adapter`, `AdapterHandle`, `StartPolicy` | `OnAppLaunch` starts on `ApplicationsToMonitor` | `OnAppLaunch` never starts by itself |
+| State (extensions) | `Extensions`, `cx.try_ext::<T>()` | | |
+| Typed settings (reading) | `Settings`, `#[derive(ActionSettings)]` | | |
+| Input simulation | `deck-input`: `InputAdapter`, `InputBusExt` | | |
+| Logging | `init`, `init_with` (log file) | | plus forwarding to the host's log |
+| Hooks | `Hooks<K>` | `HookEvent`: devices, apps, deep links, global settings | `HookEvent`: sessions, config changes, host state |
+| Actions | `ActionStatic` (the id) | `Action`: one instance per key, `&mut self`, draws on the key | `Action`: one shared object, `&self`, the host asks it |
+| Configuration form | | Property inspector HTML (+ `sdpi` datasources) | `Param`, `#[derive(ActionParams)]` |
+| Host access | | `cx.sd()`, `cx.globals()`, `cx.sdpi()` (`SdContextExt`) | `cx.md()` (`MdContextExt`) |
+| Plugin-wide config | | Global settings | Setup flow + stored config entries |
+| Only here | | Dials, touch strip, titles, images, states | Variables, events, devices and layouts, button state and icon providers |
+| Entry | `Plugin` builder, `run_plugin` | launch arguments from Stream Deck | environment from the Macro Deck supervisor |
+
+Every platform crate re-exports the shared items in its `prelude`, so a single-platform
+plugin imports one prelude and never names `deck-core`.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+## Examples
+
+One plugin, "hello", written for both platforms. Its shared half is a crate of its own, so
+the split is enforced by the compiler: it depends on `deck-core` only and cannot reach
+either platform.
+
+| Path | Half | What it shows |
+|------|------|---------------|
+| [`examples/hello-shared`](examples/hello-shared/src/lib.rs) | **shared** | A topic and the adapter that publishes it, two extensions, a typed settings struct |
+| [`crates/streamdeck-lib/examples/hello_streamdeck.rs`](crates/streamdeck-lib/examples/hello_streamdeck.rs) | **Stream Deck** | Per-key actions drawing titles and states, a property inspector datasource, global settings, input simulation, hooks |
+| [`crates/macrodeck-lib/examples/hello_plugin.rs`](crates/macrodeck-lib/examples/hello_plugin.rs) | **Macro Deck** | Actions with forms, dynamic options, button state and icon, an item picker, variables, events, a setup flow, a device with key images |
+| [`crates/macrodeck-lib/examples/mock_host.rs`](crates/macrodeck-lib/examples/mock_host.rs) | test tool | A scripted Macro Deck host that drives the Macro Deck example through the protocol |
+
+```bash
+cargo test -p hello-shared
+cargo build -p streamdeck-lib --examples      # runs only when Stream Deck launches it
+cargo build -p macrodeck-lib --examples
+cargo run -p macrodeck-lib --example mock_host -- target/debug/examples/hello_plugin.exe
+```
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+## Shared building blocks
+
+Everything in this section is `deck-core` and runs unchanged on both platforms. The
+snippets use `streamdeck_lib::prelude::*`; with `macrodeck_lib::prelude::*` (or
+`deck_core::prelude::*` in a shared crate) they are the same.
+
+### Topics
+
 ```rust
 use streamdeck_lib::prelude::*;
-use tracing::info;
+
+#[derive(Debug, Clone)]
+pub struct VolumeChanged { pub level: u8 }
+
+pub const VOLUME_CHANGED: TopicId<VolumeChanged> = TopicId::new("audio.volume-changed");
+
+fn publish(cx: &Context) {
+    let bus = cx.bus();
+    bus.publish_t(VOLUME_CHANGED, VolumeChanged { level: 75 });         // actions + adapters subscribed
+    bus.action_notify_all_t(VOLUME_CHANGED, VolumeChanged { level: 75 }); // all actions
+    bus.action_notify_id_t("com.example.audio.volume", VOLUME_CHANGED, VolumeChanged { level: 50 });
+    bus.adapters_notify_all_t(VOLUME_CHANGED, VolumeChanged { level: 0 });
+}
+```
+
+An action subscribes with `fn topics(&self) -> &'static [&'static str] { &[VOLUME_CHANGED.name] }`
+and reads the event in `on_notify` with `event.downcast(VOLUME_CHANGED)`. Only the
+`on_notify` signature differs per platform (Stream Deck passes the key's context id).
+`bus.action_notify_context_t` targets one Stream Deck key; Macro Deck has no per-key
+contexts.
+
+### Adapters
+
+```rust
+use crossbeam_channel::{Receiver, bounded, select, tick};
+use std::{sync::Arc, time::Duration};
+use streamdeck_lib::prelude::*;
+
+pub struct Heartbeat;
+
+impl AdapterStatic for Heartbeat {
+    const NAME: &'static str = "hello.heartbeat";
+}
+
+impl Adapter for Heartbeat {
+    fn name(&self) -> &'static str { Self::NAME }
+    fn policy(&self) -> StartPolicy { StartPolicy::Eager }   // or OnAppLaunch, Manual
+    fn topics(&self) -> &'static [&'static str] { &[] }      // topics delivered to `inbox`
+
+    fn start(&self, _cx: &Context, bus: Arc<dyn Bus>, inbox: Receiver<Arc<ErasedTopic>>) -> AdapterResult {
+        let (stop_tx, stop_rx) = bounded::<()>(1);
+        let join = std::thread::spawn(move || {
+            let ticker = tick(Duration::from_secs(5));
+            loop {
+                select! {
+                    recv(ticker) -> _ => bus.publish_t(VOLUME_CHANGED, VolumeChanged { level: 75 }),
+                    recv(inbox) -> msg => if msg.is_err() { break },
+                    recv(stop_rx) -> _ => break,
+                }
+            }
+        });
+        Ok(AdapterHandle::from_crossbeam(join, stop_tx))
+    }
+}
+```
+
+`StartPolicy::Manual` adapters (and, on Macro Deck, `OnAppLaunch` ones) are started and
+stopped with `bus.adapter(AdapterControl::Start(..))` / `Stop(..)`.
+
+### Extensions
+
+```rust
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+pub struct Lights(Mutex<Vec<String>>);
+
+// register:  Plugin::new().add_extension(Arc::new(Lights::default()))
+// use:       if let Some(lights) = cx.try_ext::<Lights>() { ... }
+//            let lights = cx.exts().require::<Lights>();   // panics if not registered
+```
+
+For the backing type: `arc_swap::ArcSwap` for lock-free reads with rare replacements,
+`parking_lot::RwLock` for frequent reads, `dashmap::DashMap` for per-key access.
+
+### Typed settings
+
+Both platforms hand an action the values the user configured as a JSON map (Stream Deck:
+the key's settings, Macro Deck: the action's parameters). Read it into a struct:
+
+```rust
+use streamdeck_lib::prelude::*;
+
+#[derive(ActionSettings, Default)]
+struct MySettings {
+    target: String,                 // key "target"
+    #[setting(default = 400)]
+    hold_threshold: u64,            // key "holdThreshold"
+    #[setting(rename = "iconFile")]
+    icon: Option<String>,
+    #[setting(skip)]
+    cached_label: Option<String>,   // not a setting
+}
+
+let s: MySettings = Settings::from(map).parse();
+```
+
+Keys are the camelCase field names; a missing or malformed value takes `default = ..`,
+else `Default::default()`. Numbers and booleans sent as strings are accepted. Only
+*reading* is shared: the form that produces the values is platform code.
+
+### Input simulation
+
+`deck-input` is re-exported as `streamdeck_lib::input` and `macrodeck_lib::input`.
+Register the adapter, then publish combos on the bus:
+
+```rust
+use streamdeck_lib::input::{InputAdapter, InputBusExt, InputCombo, Key, Modifiers};
+
+// Plugin::new().add_adapter(InputAdapter::new())
+
+fn press(cx: &Context) {
+    let bus = cx.bus();
+    bus.execute(InputCombo::copy());                                   // Ctrl+C
+    bus.execute(InputCombo::key(Key::KeyS).with(Modifiers::CONTROL | Modifiers::SHIFT));
+    bus.execute_str("Ctrl+Alt+T");                                     // parsed
+    bus.type_text("Hello");                                            // Unicode text
+}
+```
+
+To run input directly instead of over the bus, use an executor
+(`DefaultExecutor::new().execute(&combo)`, `RawInputExecutor` for key down/up and the
+mouse) and `DefaultInputParser::new().parse_combo("Ctrl+C")`.
+
+### Logging
+
+`init(PLUGIN_ID)` writes a log file per run under `%APPDATA%\<plugin id>` and keeps
+the last four runs; `init_with(id, prefix, keep)` customises it. Hold the returned guard until
+the plugin exits. On Macro Deck, `macrodeck_lib::init` also forwards `tracing` output to
+the host's log viewer. Use the `tracing` macros everywhere.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+## Stream Deck
+
+On Stream Deck each key is an instance of its action: it receives the key's events and
+draws on the key.
+
+### A minimal plugin
+
+```rust
+use streamdeck_lib::prelude::*;
 
 const PLUGIN_ID: &str = "com.example.hello";
 
 #[derive(Default)]
-struct HelloAction;
+struct HelloAction { presses: u32 }
 
 impl ActionStatic for HelloAction {
-    const ID: &'static str = "com.example.hello.action";
+    const ID: &'static str = "com.example.hello.action";   // the manifest's action UUID
 }
 
 impl Action for HelloAction {
     fn id(&self) -> &str { Self::ID }
 
     fn key_down(&mut self, cx: &Context, ev: &incoming::KeyDown) {
-        cx.sd().set_title_simple(&ev.context, "👋");
-        cx.sd().show_ok(&ev.context);
-        info!("HelloAction pressed on {}", ev.context);
+        self.presses += 1;
+        cx.sd().set_title_simple(ev.context, format!("#{}", self.presses));
+        cx.sd().show_ok(ev.context);
     }
 }
 
 fn main() -> anyhow::Result<()> {
-    // Initialize file-based logging (keeps last 4 runs)
     let _guard = init(PLUGIN_ID);
-
-    // Build and run the plugin
-    let plugin = Plugin::new()
-        .add_action(ActionFactory::default_of::<HelloAction>());
-
+    let plugin = Plugin::new().add_action(ActionFactory::default_of::<HelloAction>());
     run_plugin(plugin)
 }
 ```
 
-### Actions — Full Event Handling
+### Action lifecycle
+
+| Method | When |
+|--------|------|
+| `init` / `teardown` | Instance created / destroyed |
+| `will_appear` / `will_disappear` | Key becomes visible / leaves the deck |
+| `key_down` / `key_up` | Key press / release |
+| `dial_down` / `dial_up` / `dial_rotate` / `touch_tap` | Stream Deck + encoders and touch strip |
+| `did_receive_settings` | The property inspector changed a setting |
+| `property_inspector_did_appear` / `_did_disappear` | Property inspector opened / closed |
+| `did_receive_sdpi_request` | sdpi-components datasource request |
+| `did_receive_property_inspector_message` | Any other property inspector message |
+| `on_global_event` | Every Stream Deck event, unfiltered |
+| `on_notify` | A topic event |
+
+Event views expose their payload fields directly: `ev.context`, `ev.settings`,
+`ev.ticks` (dial), and so on.
+
+### Talking to Stream Deck (`cx.sd()`)
+
 ```rust
-use streamdeck_lib::prelude::*;
-use tracing::{info, debug};
-
-#[derive(Default)]
-struct DemoAction {
-    press_count: u32,
-}
-
-impl ActionStatic for DemoAction {
-    const ID: &'static str = "com.example.demo.action";
-}
-
-impl Action for DemoAction {
-    fn id(&self) -> &str { Self::ID }
-
-    // Called when this action instance is created
-    fn init(&mut self, _cx: &Context, ctx_id: &str) {
-        info!("Action initialized: {ctx_id}");
-    }
-
-    // Called when the action appears on the Stream Deck
-    fn will_appear(&mut self, cx: &Context, ev: &incoming::WillAppear) {
-        cx.sd().set_title_simple(&ev.context, "Ready");
-    }
-
-    // Key press events
-    fn key_down(&mut self, cx: &Context, ev: &incoming::KeyDown) {
-        self.press_count += 1;
-        cx.sd().set_title_simple(&ev.context, &format!("#{}", self.press_count));
-        cx.sd().show_ok(&ev.context);
-    }
-
-    fn key_up(&mut self, _cx: &Context, ev: &incoming::KeyUp) {
-        debug!("Key released on {}", ev.context);
-    }
-
-    // Encoder/dial events (Stream Deck+ and Neo)
-    fn dial_rotate(&mut self, cx: &Context, ev: &incoming::DialRotate) {
-        info!("Dial rotated by {} ticks", ev.payload.ticks);
-        cx.sd().set_feedback(&ev.context, serde_json::json!({
-            "value": ev.payload.ticks
-        }));
-    }
-
-    fn dial_down(&mut self, _cx: &Context, ev: &incoming::DialDown) {
-        info!("Dial pressed on {}", ev.context);
-    }
-
-    fn touch_tap(&mut self, _cx: &Context, ev: &incoming::TouchTap) {
-        info!("Touch at ({}, {})", ev.payload.tap_pos.0, ev.payload.tap_pos.1);
-    }
-
-    // Settings received from Stream Deck
-    fn did_receive_settings(&mut self, _cx: &Context, ev: &incoming::DidReceiveSettings) {
-        debug!("Settings: {:?}", ev.payload.settings);
-    }
-
-    // Property Inspector communication
-    fn did_receive_property_inspector_message(
-        &mut self,
-        cx: &Context,
-        ev: &incoming::DidReceivePropertyInspectorMessage,
-        _is_sdpi: bool,
-    ) {
-        // Echo back to PI
-        cx.sd().send_to_property_inspector(&ev.context, ev.payload.clone());
-    }
-
-    // React to global Stream Deck events
-    fn on_global_event(&mut self, _cx: &Context, ev: &incoming::IncomingEvent) {
-        debug!("Global event: {:?}", ev);
-    }
-
-    // Typed notifications from the internal bus
-    fn topics(&self) -> &'static [&'static str] { &["demo.topic"] }
-    fn on_notify(&mut self, _cx: &Context, ctx_id: &str, ev: &ErasedTopic) {
-        debug!("Notification on {ctx_id}: {:?}", ev);
-    }
-
-    // Cleanup when action is removed
-    fn teardown(&mut self, _cx: &Context, ctx_id: &str) {
-        info!("Action torn down: {ctx_id}");
-    }
-}
+let sd = cx.sd();
+sd.set_title_simple(ctx, "Hello");
+sd.set_title(ctx, Some("Multi".into()), Some(0), Some(outgoing::Target::Both));
+sd.clear_title(ctx);
+sd.set_image_b64(ctx, "data:image/png;base64,...");
+sd.set_state(ctx, 1);
+sd.set_settings(ctx, settings_map);
+sd.get_settings(ctx);
+sd.set_feedback(ctx, serde_json::json!({ "value": "75%", "indicator": { "value": 75 } }));
+sd.set_feedback_layout(ctx, "$X1");
+sd.set_trigger_description(ctx, Some("Long touch".into()), Some("Push".into()), Some("Rotate".into()), Some("Touch".into()));
+sd.show_ok(ctx);
+sd.show_alert(ctx);
+sd.send_to_property_inspector(ctx, serde_json::json!({ "message": "hi" }));
+sd.switch_to_profile(device, Some("Profile".into()), None);
+sd.open_url("https://example.com");
+sd.log_message("visible in the Stream Deck log");
 ```
 
-### Stream Deck Client — Full API
+### Global settings (`cx.globals()`)
+
+Plugin-wide values, kept by Stream Deck and synced on every write:
+
 ```rust
-use streamdeck_lib::prelude::*;
-
-fn demonstrate_sd_client(cx: &Context, context: &str) {
-    let sd = cx.sd();
-
-    // ---- Titles ----
-    sd.set_title_simple(context, "Hello");
-    sd.set_title(context, Some("Multi".into()), Some(0), Some(outgoing::Target::Both));
-    sd.clear_title(context);
-
-    // ---- Images ----
-    sd.set_image_b64(context, "data:image/png;base64,...");
-    sd.set_image(context, Some("base64...".into()), Some(0), None);
-
-    // ---- States ----
-    sd.set_state(context, 1); // Switch to state 1
-
-    // ---- Settings ----
-    sd.get_settings(context);
-    sd.set_settings(context, serde_json::Map::from_iter([
-        ("key".into(), serde_json::json!("value"))
-    ]));
-
-    // ---- Feedback (Stream Deck+ / Neo LCD) ----
-    sd.set_feedback(context, serde_json::json!({
-        "title": "Volume",
-        "value": "75%",
-        "indicator": { "value": 75 }
-    }));
-    sd.set_feedback_layout(context, "$X1");
-
-    // ---- Trigger descriptions (encoder tooltips) ----
-    sd.set_trigger_description(
-        context,
-        Some("Long press action".into()),  // long_touch
-        Some("Push action".into()),         // push
-        Some("Rotate action".into()),       // rotate
-        Some("Tap action".into()),          // touch
-    );
-
-    // ---- Toasts / Alerts ----
-    sd.show_ok(context);     // Green checkmark
-    sd.show_alert(context);  // Yellow warning
-
-    // ---- Property Inspector ----
-    sd.send_to_property_inspector(context, serde_json::json!({
-        "message": "Hello from plugin!"
-    }));
-
-    // ---- Utilities ----
-    sd.open_url("https://example.com");
-    sd.log_message("Debug message visible in Stream Deck logs");
-}
-```
-
-### Global Settings — Persistent Plugin State
-```rust
-use streamdeck_lib::prelude::*;
-
-fn demonstrate_global_settings(cx: &Context) {
-    let globals = cx.globals();
-
-    // ---- Read ----
-    let snapshot = globals.snapshot();                    // Clone entire map
-    let val = globals.get("my_key");                      // Get single key
-    let vals = globals.get_many(&["key1", "key2"]);       // Get multiple keys
-
-    // ---- Write (auto-syncs to Stream Deck) ----
-    globals.set("counter", serde_json::json!(42));
-    globals.set_many([
-        ("name", serde_json::json!("Alice")),
-        ("enabled", serde_json::json!(true)),
-    ]);
-    globals.replace(serde_json::Map::new());              // Replace all
-
-    // ---- Delete ----
-    globals.delete("old_key");
-    globals.delete_many(&["key1", "key2"]);
-    globals.delete_all();
-
-    // ---- Batch edit (single push) ----
-    globals.with_mut(|map| {
-        map.insert("a".into(), serde_json::json!(1));
-        map.insert("b".into(), serde_json::json!(2));
-        map.remove("c");
-    });
-}
-```
-
-### Hooks — Observe Runtime & Stream Deck Lifecycle
-```rust
-use streamdeck_lib::prelude::*;
-use tracing::{info, debug};
-
-let hooks = AppHooks::new()
-    .append(|cx, ev| match ev {
-        // Runtime lifecycle
-        HookEvent::Init => info!("Plugin initialized"),
-        HookEvent::Exit => info!("Plugin shutting down"),
-        HookEvent::Tick => { /* Called each runtime tick */ }
-
-        // Application monitoring
-        HookEvent::ApplicationDidLaunch(app) => info!("App launched: {app}"),
-        HookEvent::ApplicationDidTerminate(app) => info!("App closed: {app}"),
-
-        // Device events
-        HookEvent::DeviceDidConnect(dev, info) => {
-            info!("Device connected: {dev} ({}x{})", info.size.columns, info.size.rows);
-        }
-        HookEvent::DeviceDidDisconnect(dev) => info!("Device disconnected: {dev}"),
-
-        // Deep links (streamdeck://...)
-        HookEvent::DidReceiveDeepLink(url) => info!("Deep link: {url}"),
-
-        // Global settings changed
-        HookEvent::DidReceiveGlobalSettings(settings) => {
-            debug!("Global settings updated: {settings:?}");
-        }
-
-        // Raw message observation
-        HookEvent::Incoming(msg) => debug!("← SD: {msg:?}"),
-        HookEvent::Outgoing(msg) => debug!("→ SD: {msg:?}"),
-
-        // Internal bus events
-        HookEvent::ActionNotify(ev) => debug!("Action notify: {:?}", ev),
-        HookEvent::AdapterNotify(target, ev) => debug!("Adapter notify to {target:?}: {:?}", ev),
-        HookEvent::AdapterControl(ctl) => debug!("Adapter control: {ctl:?}"),
-        _ => {}
-    });
-
-let plugin = Plugin::new()
-    .set_hooks(hooks)
-    .add_action(ActionFactory::default_of::<MyAction>());
-```
-
-### Typed Pub/Sub — Topics & Notifications
-```rust
-use std::sync::Arc;
-use streamdeck_lib::prelude::*;
-use tracing::info;
-
-// 1) Define strongly-typed topics
-pub const VOLUME_CHANGED: TopicId<VolumeEvent> = TopicId::new("audio.volume");
-pub const TRACK_CHANGED: TopicId<TrackEvent> = TopicId::new("audio.track");
-
-#[derive(Debug, Clone)]
-pub struct VolumeEvent { pub level: u8 }
-
-#[derive(Debug, Clone)]
-pub struct TrackEvent { pub title: String, pub artist: String }
-
-// 2) Publish from anywhere with a Context
-fn publish_events(cx: &Context) {
-    let bus = cx.bus();
-
-    // Broadcast to all subscribers (actions + adapters)
-    bus.publish_t(VOLUME_CHANGED, VolumeEvent { level: 75 });
-
-    // Target specific actions
-    bus.action_notify_all_t(TRACK_CHANGED, TrackEvent {
-        title: "Song".into(),
-        artist: "Artist".into(),
-    });
-
-    // Target by action ID
-    bus.action_notify_id_t(
-        "com.example.volume",
-        VOLUME_CHANGED,
-        VolumeEvent { level: 50 },
-    );
-
-    // Target by context (single instance)
-    bus.action_notify_context_t(
-        "ABC123",
-        VOLUME_CHANGED,
-        VolumeEvent { level: 100 },
-    );
-}
-
-// 3) Subscribe in an Action
-#[derive(Default)]
-struct VolumeAction;
-
-impl ActionStatic for VolumeAction {
-    const ID: &'static str = "com.example.volume";
-}
-
-impl Action for VolumeAction {
-    fn id(&self) -> &str { Self::ID }
-
-    fn topics(&self) -> &'static [&'static str] {
-        &[VOLUME_CHANGED.name, TRACK_CHANGED.name]
-    }
-
-    fn on_notify(&mut self, cx: &Context, ctx_id: &str, ev: &ErasedTopic) {
-        if let Some(vol) = ev.downcast(VOLUME_CHANGED) {
-            info!("Volume now {}%", vol.level);
-            cx.sd().set_title_simple(ctx_id, &format!("{}%", vol.level));
-        }
-        if let Some(track) = ev.downcast(TRACK_CHANGED) {
-            info!("Now playing: {} - {}", track.artist, track.title);
-        }
-    }
-}
-```
-
-### Adapters — Background Workers
-```rust
-use std::sync::Arc;
-use streamdeck_lib::prelude::*;
-use tracing::info;
-
-#[derive(Default)]
-struct AudioAdapter;
-
-impl AdapterStatic for AudioAdapter {
-    const NAME: &'static str = "audio.monitor";
-}
-
-impl Adapter for AudioAdapter {
-    fn name(&self) -> &'static str { Self::NAME }
-
-    // When to start this adapter
-    fn policy(&self) -> StartPolicy {
-        StartPolicy::Eager       // Start immediately
-        // StartPolicy::OnAppLaunch // Start when monitored app launches
-        // StartPolicy::Manual      // Start/stop via bus control messages
-    }
-
-    // Topics this adapter subscribes to
-    fn topics(&self) -> &'static [&'static str] {
-        &[VOLUME_CHANGED.name]
-    }
-
-    fn start(
-        &self,
-        _cx: &Context,
-        bus: Arc<dyn Bus>,
-        inbox: crossbeam_channel::Receiver<Arc<ErasedTopic>>,
-    ) -> AdapterResult {
-        let (tx_stop, rx_stop) = crossbeam_channel::bounded::<()>(1);
-
-        let handle = std::thread::spawn(move || {
-            info!("AudioAdapter started");
-
-            loop {
-                crossbeam_channel::select! {
-                    // Handle incoming messages
-                    recv(inbox) -> msg => {
-                        match msg {
-                            Ok(ev) => {
-                                if let Some(vol) = ev.downcast(VOLUME_CHANGED) {
-                                    info!("Adapter received volume: {}", vol.level);
-                                    // Forward to all actions
-                                    bus.action_notify(
-                                        ActionTarget::All,
-                                        Arc::new(ErasedTopic::new(VOLUME_CHANGED, vol.clone())),
-                                    );
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    // Handle shutdown signal
-                    recv(rx_stop) -> _ => break,
-                }
-            }
-
-            info!("AudioAdapter stopped");
-        });
-
-        Ok(AdapterHandle::from_crossbeam(handle, tx_stop))
-    }
-}
-
-// Register the adapter
-let plugin = Plugin::new()
-    .add_adapter(AudioAdapter::default())
-    .add_action(ActionFactory::default_of::<VolumeAction>());
-```
-
-### Extensions — Shared Plugin State
-```rust
-use std::sync::{Arc, RwLock};
-use streamdeck_lib::prelude::*;
-
-// Define shared state
-struct AppState {
-    counter: RwLock<u32>,
-    config: Config,
-}
-
-struct Config {
-    api_key: String,
-}
-
-// Register extensions when building plugin
-let state = Arc::new(AppState {
-    counter: RwLock::new(0),
-    config: Config { api_key: "secret".into() },
+let globals = cx.globals();
+let value = globals.get("key");
+let all = globals.snapshot();
+globals.set("counter", serde_json::json!(42));
+globals.set_many([("name", serde_json::json!("Ada")), ("enabled", serde_json::json!(true))]);
+globals.delete("old_key");
+globals.with_mut(|map| {                       // one push for several edits
+    map.insert("a".into(), serde_json::json!(1));
+    map.remove("b");
 });
+```
 
-let plugin = Plugin::new()
-    .add_extension(state)
-    .add_action(ActionFactory::default_of::<MyAction>());
+### Property inspector
 
-// Access from any action
-impl Action for MyAction {
-    fn id(&self) -> &str { Self::ID }
+Property inspectors are HTML in the `.sdPlugin` folder using sdpi-components (bundled
+locally). A dynamic list asks the action:
 
-    fn key_down(&mut self, cx: &Context, ev: &incoming::KeyDown) {
-        // Get the extension (panics if not registered)
-        let state = cx.exts().require::<AppState>();
+```html
+<sdpi-select setting="light" datasource="getLights" hot-reload></sdpi-select>
+```
 
-        // Or safely try to get it
-        if let Some(state) = cx.try_ext::<AppState>() {
-            let mut counter = state.counter.write().unwrap();
-            *counter += 1;
-            cx.sd().set_title_simple(&ev.context, &counter.to_string());
-        }
+```rust
+fn did_receive_sdpi_request(&mut self, cx: &Context, req: &DataSourceRequest<'_>) {
+    if req.event == "getLights" {
+        cx.sdpi().reply(req, [
+            DataSourceResultItem::Item(DataSourceItem { disabled: None, label: Some("Kitchen".into()), value: "kitchen".into() }),
+            DataSourceResultItem::Group(DataSourceGroup {
+                label: Some("Office".into()),
+                children: vec![DataSourceItem { disabled: None, label: Some("Desk".into()), value: "desk".into() }],
+            }),
+        ]);
     }
 }
 ```
 
-### SDPI Components — Datasource Support
-```rust
-use streamdeck_lib::prelude::*;
+### Hooks
 
-impl Action for MyAction {
+```rust
+let hooks = AppHooks::new().append(|cx, ev| match ev {
+    HookEvent::Init | HookEvent::Exit | HookEvent::Tick => {}
+    HookEvent::ApplicationDidLaunch(app) => tracing::info!("launched: {app}"),
+    HookEvent::DeviceDidConnect(id, info) => tracing::info!("{id}: {}x{}", info.size.columns, info.size.rows),
+    HookEvent::DidReceiveGlobalSettings(settings) => tracing::debug!(?settings),
+    HookEvent::DidReceiveDeepLink(url) => tracing::info!("deep link {url}"),
+    HookEvent::Incoming(_) | HookEvent::Outgoing(_) => {}   // raw protocol traffic
+    _ => {}
+});
+let plugin = Plugin::new().set_hooks(hooks);
+```
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+## Macro Deck
+
+On Macro Deck the button belongs to the user: an action is a step in the button's flow,
+there is one shared action object, and the host *asks* it, each time with the parameters
+the user configured.
+
+```rust
+use macrodeck_lib::prelude::*;
+
+const PLUGIN_ID: &str = "com.example.hello";
+
+#[derive(ActionSettings, ActionParams)]
+struct GreetSettings {
+    #[param(label = "Name", required)]
+    #[setting(default = "world")]
+    name: String,
+}
+
+struct SayHello;
+
+impl ActionStatic for SayHello {
+    const ID: &'static str = "say-hello";   // local id; Macro Deck qualifies it with the plugin id
+}
+
+impl Action for SayHello {
     fn id(&self) -> &str { Self::ID }
 
-    // Handle sdpi-components datasource requests
-    fn did_receive_sdpi_request(&mut self, cx: &Context, req: &DataSourceRequest<'_>) {
-        match req.event {
-            "getColors" => {
-                cx.sdpi().reply(req, [
-                    DataSourceResultItem::Item(DataSourceItem {
-                        disabled: None,
-                        label: Some("Red".into()),
-                        value: "#ff0000".into(),
-                    }),
-                    DataSourceResultItem::Item(DataSourceItem {
-                        disabled: None,
-                        label: Some("Green".into()),
-                        value: "#00ff00".into(),
-                    }),
-                    // Grouped items
-                    DataSourceResultItem::Group(DataSourceGroup {
-                        label: Some("Blues".into()),
-                        children: vec![
-                            DataSourceItem {
-                                disabled: None,
-                                label: Some("Light Blue".into()),
-                                value: "#add8e6".into(),
-                            },
-                            DataSourceItem {
-                                disabled: Some(true),
-                                label: Some("Dark Blue (disabled)".into()),
-                                value: "#00008b".into(),
-                            },
-                        ],
-                    }),
-                ]);
-            }
-            _ => {}
-        }
+    fn definition(&self) -> ActionDefinition {
+        ActionDefinition::new("Say hello").params::<GreetSettings>()
+    }
+
+    fn execute(&self, cx: &Context, req: &ExecuteRequest) -> ActionResult {
+        let s: GreetSettings = req.settings().parse();
+        cx.md().notify("Hello", format!("Hello, {}!", s.name)).into()
     }
 }
-```
-
-### Input System — Keyboard & Mouse Synthesis (Windows)
-```rust
-use streamdeck_lib::input::*;
-
-// Create executor (Windows SendInput)
-let executor = DefaultInputExecutor::new();
-
-// Single key press
-executor.key_press(Key::A)?;
-executor.key_press(Key::Enter)?;
-
-// Key combinations
-let combo = InputCombo::new(Key::C)
-    .ctrl();
-executor.execute_combo(&combo)?;  // Ctrl+C
-
-// Complex combos
-let combo = InputCombo::new(Key::S)
-    .ctrl()
-    .shift();
-executor.execute_combo(&combo)?;  // Ctrl+Shift+S
-
-// Mouse actions
-executor.mouse_click(MouseButton::Left)?;
-executor.mouse_double_click(MouseButton::Left)?;
-executor.scroll(ScrollDirection::Up, 3)?;
-
-// Hold keys
-executor.key_down(Key::LShift)?;
-executor.key_press(Key::A)?;
-executor.key_press(Key::B)?;
-executor.key_up(Key::LShift)?;
-
-// Parse from string (useful for user configs)
-let parser = DefaultInputParser::new();
-let combo = parser.parse_combo("Ctrl+Alt+Delete")?;
-executor.execute_combo(&combo)?;
-```
-
-### Logging — File-based with Rotation
-```rust
-use streamdeck_lib::{init, init_with, run_plugin};
 
 fn main() -> anyhow::Result<()> {
-    // Initialize logging (stores in %APPDATA%/<plugin_id>/)
-    // Keeps last 4 log files by default
-    let _guard = init("com.example.plugin");
-
-    // Or customize
-    let _guard = init_with(
-        "com.example.plugin",
-        "my-plugin",  // File prefix
-        10,           // Keep last 10 runs
-    );
-
-    // Now use tracing macros anywhere
-    tracing::info!("Plugin starting");
-    tracing::debug!("Debug info");
-    tracing::error!("Something went wrong");
-
-    // Guard must be held until shutdown to flush logs
-    run_plugin(build_plugin())
+    let _guard = init(PLUGIN_ID);           // log file + forwarding to the host
+    let plugin = Plugin::new()
+        .identity("Hello", env!("CARGO_PKG_VERSION"))   // = manifest.json name/version
+        .add_action(SayHello);
+    run_plugin(plugin)
 }
 ```
 
+| `Action` method | When the host calls it |
+|-----------------|------------------------|
+| `definition` | On connect: name, parameters, what the action provides |
+| `execute` | A flow reaches the action |
+| `options` | A dynamic dropdown opens in the editor |
+| `state` / `icon` / `icon_content` | Polled while a button follows the action |
+
+Beyond actions, the `Plugin` builder takes `add_variables` (`VariableProvider`),
+`add_events` (`EventProvider`), `setup_flow` (`SetupFlow`), `add_layout` and
+`device_provider` (`DeviceProvider`). The Macro Deck example uses all of them, and
+[`CLAUDE.md`](CLAUDE.md) ("Building a Macro Deck plugin") documents each with its rules.
+
+The plugin is an executable named in `manifest.json` `entrypoints`. Started by hand
+(`macrodeck-plugin run --executable <path>`, an IDE), it registers itself: it asks once to
+be approved in Macro Deck (Developer Mode) and keeps the credential.
+
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
-<!-- ROADMAP -->
+## One plugin, both platforms
 
-## Roadmap
+Put the shared half in a crate of its own that depends on `deck-core` (and `deck-input`
+if it simulates input) at **the same tag** as the platform crates, so cargo builds one
+copy of it:
 
-See the [open issues](https://github.com/veelume/deck-kit/issues) for the full roadmap.
+```toml
+# shared/Cargo.toml
+[dependencies]
+deck-core = { git = "https://github.com/veelume/deck-kit", tag = "v0.7.0" }
+
+# streamdeck/Cargo.toml                                  # macrodeck/Cargo.toml
+[dependencies]                                           # [dependencies]
+shared = { path = "../shared" }                          # shared = { path = "../shared" }
+streamdeck-lib = { git = "...", tag = "v0.7.0" }         # macrodeck-lib = { git = "...", tag = "v0.7.0" }
+```
+
+The shared crate holds topics, adapters, extensions and settings structs; each platform
+crate holds its actions, its configuration form and `main`, and registers the shared
+adapters and extensions with its own `Plugin` builder. The [examples](#examples) are laid
+out this way.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-<!-- CONTRIBUTING -->
 
 ## Contributing
 
-Contributions make the open source community amazing!
-Fork the repo, create a feature branch, and open a PR 🚀
+Contributions are welcome: fork the repo, create a feature branch, and open a pull request.
+Commits follow [Conventional Commits](https://www.conventionalcommits.org/) (the changelog is
+generated from them). [`CLAUDE.md`](CLAUDE.md) describes the workspace layout and the rules
+for each crate.
 
-1. Fork the Project
-2. Create your Feature Branch (`git checkout -b feature/AmazingFeature`)
-3. Commit (`git commit -m 'Add some AmazingFeature'`)
-4. Push (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
+```bash
+git config core.hooksPath .githooks      # fmt on commit, message check, checks before push
+cargo test --workspace
+cargo clippy --all-targets --all-features
+```
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-<!-- LICENSE -->
 
 ## License
 
 Distributed under the MIT OR Apache-2.0 License.
 See [`LICENSE-MIT`](LICENSE-MIT) and [`LICENSE-APACHE`](LICENSE-APACHE).
 
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-<!-- CONTACT -->
-
-## Contact
-
-Project Link: [https://github.com/veelume/deck-kit](https://github.com/veelume/deck-kit)
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-<!-- ACKNOWLEDGMENTS -->
+`crates/macrodeck-lib/spec/` holds copies of Macro Deck's protocol specs under the Apache
+License 2.0 (see its README).
 
 ## Acknowledgments
 
 * [Elgato Stream Deck SDK](https://docs.elgato.com/streamdeck/sdk/references/websocket/plugin)
-* [Rust language](https://www.rust-lang.org/)
+* [Macro Deck](https://github.com/Macro-Deck-App/Macro-Deck)
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-<!-- MARKDOWN LINKS & IMAGES -->
 
 [contributors-shield]: https://img.shields.io/github/contributors/veelume/deck-kit.svg?style=for-the-badge
 [contributors-url]: https://github.com/veelume/deck-kit/graphs/contributors
@@ -744,8 +531,3 @@ Project Link: [https://github.com/veelume/deck-kit](https://github.com/veelume/d
 [issues-url]: https://github.com/veelume/deck-kit/issues
 [license-shield]: https://img.shields.io/github/license/veelume/deck-kit.svg?style=for-the-badge
 [license-url]: https://github.com/veelume/deck-kit/blob/main/LICENSE-MIT
-[linkedin-shield]: https://img.shields.io/badge/-LinkedIn-black.svg?style=for-the-badge&logo=linkedin&colorB=555
-[linkedin-url]: https://linkedin.com/in/yourlinkedin
-[product-screenshot]: images/screenshot.png
-[Rust-shield]: https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white
-[Rust-url]: https://www.rust-lang.org/

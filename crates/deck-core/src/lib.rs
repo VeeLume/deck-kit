@@ -3,7 +3,9 @@
 //! [`Context`], and logging.
 //!
 //! Plugin authors normally use these through a platform crate's `prelude`, which
-//! re-exports everything here.
+//! re-exports everything here. Code shared by a Stream Deck and a Macro Deck plugin
+//! depends on this crate directly (at the same version as the platform crates) and uses
+//! [`prelude`]; whatever compiles against it alone runs on both platforms.
 
 mod actions;
 mod adapters;

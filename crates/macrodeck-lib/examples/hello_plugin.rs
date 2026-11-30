@@ -1,38 +1,38 @@
-//! Example Macro Deck 3 plugin, laid out like a streamdeck-lib plugin:
-//! actions as structs with `ActionStatic` ids, an extension for shared state, a topic, an
-//! adapter (a plain `deck-core` adapter that would run unchanged on Stream Deck), an
-//! action with dynamic options, button state and icon, one that asks the pressing client
-//! to pick something, variables (one of them writable), an event raised when a light is
-//! toggled, a setup flow whose stored entry a hook reads, logs forwarded to the host, and a
-//! device: a pad without hardware, with a layout that asks for key images.
-//! `examples/bundle/` holds its manifest and icon.
+//! The Macro Deck half of the hello plugin.
+//!
+//! **Shared** (`examples/hello-shared`, used unchanged by the Stream Deck example in
+//! `crates/streamdeck-lib/examples/hello_streamdeck.rs`): the heartbeat topic and its adapter,
+//! the `Stats` and `Lights` extensions, and the typed `GreetSettings`.
+//!
+//! **Macro Deck only** (this file): actions the host asks (`definition`, `execute`,
+//! `options`, `state`, `icon`) with forms declared through `Param` and `ActionParams`, one
+//! that asks the pressing client to pick something, variables (one of them writable), an
+//! event raised when a light is toggled, a setup flow whose stored entry a hook reads, logs
+//! forwarded to the host, and a device: a pad without hardware, with a layout that asks for
+//! key images. `examples/bundle/` holds its manifest and icon.
 //!
 //! Run it against the scripted mock host:
 //!   cargo run -p macrodeck-lib --example mock_host -- target/debug/examples/hello_plugin.exe
 
-use constcat::concat;
-use crossbeam_channel::{bounded, select, tick};
+// shared: the platform-neutral half
+use hello_shared::{
+    GreetSettings, HEARTBEAT, Heartbeat, HeartbeatAdapter, KNOWN_LIGHTS, Lights, Stats,
+};
+// Macro Deck only
 use macrodeck_lib::prelude::*;
 use serde_json::{Map, Value, json};
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const PLUGIN_ID: &str = "com.example.hello-rust";
 
-// ---- topics --------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct Heartbeat(pub u64);
-pub const HEARTBEAT: TopicId<Heartbeat> = TopicId::new("hello.heartbeat");
-
-// ---- state (extension) ---------------------------------------------------
-
-#[derive(Default)]
-pub struct Stats {
-    greetings: AtomicU64,
-    beats: AtomicU64,
+/// The shared list of lights, answered as Macro Deck dynamic options.
+fn light_options() -> OptionsResult {
+    OptionsResult::new(
+        KNOWN_LIGHTS
+            .iter()
+            .map(|(id, label)| (id.to_string(), label.to_string())),
+    )
 }
 
 // ---- actions -------------------------------------------------------------
@@ -49,6 +49,8 @@ impl Action for SayHello {
         Self::ID
     }
 
+    // Declaring the form is Macro Deck's (the host renders it); the key matches the shared
+    // `GreetSettings` field that reads the value back in `execute`.
     fn definition(&self) -> ActionDefinition {
         ActionDefinition::new("Say hello")
             .description("Shows a greeting notification")
@@ -67,19 +69,19 @@ impl Action for SayHello {
         if let Some(Heartbeat(n)) = event.downcast(HEARTBEAT)
             && let Some(stats) = cx.try_ext::<Stats>()
         {
-            stats.beats.store(*n, Ordering::Relaxed);
+            stats.set_beats(*n);
         }
     }
 
     fn execute(&self, cx: &Context, req: &ExecuteRequest) -> ActionResult {
-        let name = req.str_param("name").unwrap_or("world");
+        let s: GreetSettings = req.settings().parse();
         if let Some(stats) = cx.try_ext::<Stats>() {
-            stats.greetings.fetch_add(1, Ordering::Relaxed);
+            stats.greet();
         }
         // Reaches the host's log viewer too (see `main`).
-        tracing::info!(name, "saying hello");
+        tracing::info!(name = %s.name, "saying hello");
         // Plugin → host call from inside the handler (blocking; we are on a worker thread).
-        cx.md().notify("Hello", format!("Hello, {name}!")).into()
+        cx.md().notify("Hello", s.greeting()).into()
     }
 }
 
@@ -257,10 +259,6 @@ impl Action for PressPadKey {
 
 // ---- action with dynamic options, button state and icon --------------------
 
-/// Which lights are on. A real plugin would mirror a device here from an adapter.
-#[derive(Default)]
-pub struct Lights(Mutex<HashSet<String>>);
-
 /// One struct is the typed parameters (`ActionSettings`) and the form the host renders
 /// (`ActionParams`).
 #[derive(ActionSettings, ActionParams)]
@@ -287,9 +285,7 @@ impl ToggleLight {
         if s.light.is_empty() {
             return None;
         }
-        let on = cx
-            .try_ext::<Lights>()
-            .is_some_and(|l| l.0.lock().unwrap().contains(&s.light));
+        let on = cx.try_ext::<Lights>().is_some_and(|l| l.is_on(&s.light));
         Some((s.light, if on { "on" } else { "off" }))
     }
 }
@@ -315,13 +311,7 @@ impl Action for ToggleLight {
         let Some(lights) = cx.try_ext::<Lights>() else {
             return ActionResult::failed("Lights are not available");
         };
-        let mut on = lights.0.lock().unwrap();
-        let now_on = if on.remove(&s.light) {
-            false
-        } else {
-            on.insert(s.light.clone())
-        };
-        drop(on);
+        let now_on = lights.toggle(&s.light);
         tracing::info!(light = %s.light, brightness = s.brightness, now_on, "toggled");
         // A trigger on "Light toggled" (narrowed to this light, or any) runs its flow.
         cx.md()
@@ -334,10 +324,7 @@ impl Action for ToggleLight {
 
     fn options(&self, _cx: &Context, req: &OptionsRequest) -> OptionsResult {
         match req.parameter.as_str() {
-            "light" => OptionsResult::new([
-                ("kitchen".into(), "Kitchen".into()),
-                ("desk".into(), "Desk lamp".into()),
-            ]),
+            "light" => light_options(),
             _ => OptionsResult::default(),
         }
     }
@@ -397,10 +384,7 @@ impl EventProvider for HelloEvents {
 
     fn options(&self, _cx: &Context, _event_id: &str, req: &OptionsRequest) -> OptionsResult {
         match req.parameter.as_str() {
-            "light" => OptionsResult::new([
-                ("kitchen".into(), "Kitchen".into()),
-                ("desk".into(), "Desk lamp".into()),
-            ]),
+            "light" => light_options(),
             _ => OptionsResult::default(),
         }
     }
@@ -510,13 +494,8 @@ impl VariableProvider for HelloVariables {
 
     fn read(&self, cx: &Context, id: &str) -> VariableReading {
         match id {
-            "greetings" => VariableReading::of(
-                cx.try_ext::<Stats>()
-                    .map(|s| s.greetings.load(Ordering::Relaxed)),
-            ),
-            "lights-on" => {
-                VariableReading::of(cx.try_ext::<Lights>().map(|l| l.0.lock().unwrap().len()))
-            }
+            "greetings" => VariableReading::of(cx.try_ext::<Stats>().map(|s| s.greetings())),
+            "lights-on" => VariableReading::of(cx.try_ext::<Lights>().map(|l| l.count())),
             "brightness" => match cx.try_ext::<Dimmer>() {
                 Some(d) => VariableReading::of(*d.0.lock().unwrap()).range(0.0, 100.0, 1.0),
                 None => VariableReading::unavailable(),
@@ -533,40 +512,6 @@ impl VariableProvider for HelloVariables {
         *dimmer.0.lock().unwrap() = level.clamp(0.0, 100.0);
         tracing::info!(level, "brightness set");
         WriteResult::Applied
-    }
-}
-
-// ---- adapter (platform-neutral deck-core adapter) -------------------------
-
-pub struct HeartbeatAdapter;
-
-impl AdapterStatic for HeartbeatAdapter {
-    const NAME: &'static str = concat!("hello", ".heartbeat");
-}
-
-impl Adapter for HeartbeatAdapter {
-    fn name(&self) -> &'static str {
-        Self::NAME
-    }
-
-    fn start(
-        &self,
-        _cx: &Context,
-        bus: Arc<dyn Bus>,
-        _inbox: crossbeam_channel::Receiver<Arc<ErasedTopic>>,
-    ) -> AdapterResult {
-        let (stop_tx, stop_rx) = bounded::<()>(1);
-        let join = std::thread::spawn(move || {
-            let ticker = tick(Duration::from_secs(5));
-            let mut n = 0;
-            loop {
-                select! {
-                    recv(ticker) -> _ => { n += 1; bus.publish_t(HEARTBEAT, Heartbeat(n)); }
-                    recv(stop_rx) -> _ => break,
-                }
-            }
-        });
-        Ok(AdapterHandle::from_crossbeam(join, stop_tx))
     }
 }
 
@@ -621,9 +566,11 @@ fn main() -> anyhow::Result<()> {
         .add_variables(HelloVariables)
         .add_events(HelloEvents)
         .setup_flow(SetupFlowProvider::new(BridgeSetup::default).single_entry())
+        // shared: the same adapter and extensions the Stream Deck example registers
         .add_adapter(HeartbeatAdapter)
         .add_extension(Arc::new(Stats::default()))
         .add_extension(Arc::new(Lights::default()))
+        // Macro Deck only
         .add_extension(Arc::new(Dimmer(Mutex::new(80.0))))
         .add_extension(Arc::new(PadKeys::default()))
         .set_hooks(hooks);

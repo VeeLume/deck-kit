@@ -287,12 +287,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "constcat"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "136d3e02915a2cea4d74caa8681e2d44b1c3254bdbf17d11d41d587ff858832c"
-
-[[package]]
 name = "core-foundation-sys"
 version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -634,6 +628,15 @@ name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+
+[[package]]
+name = "hello-shared"
+version = "0.7.0"
+dependencies = [
+ "crossbeam-channel",
+ "deck-core",
+ "serde_json",
+]
 
 [[package]]
 name = "hermit-abi"
@@ -992,11 +995,11 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
- "constcat",
  "crossbeam-channel",
  "deck-core",
  "deck-input",
  "getrandom 0.4.3",
+ "hello-shared",
  "macrodeck-macros",
  "reqwest",
  "serde",
@@ -1660,6 +1663,7 @@ dependencies = [
  "crossbeam-channel",
  "deck-core",
  "deck-input",
+ "hello-shared",
  "serde",
  "serde_json",
  "streamdeck-views-macros",

@@ -23,10 +23,13 @@ This file documents two things:
 | `crates/deck-core` | Platform-neutral: `TopicId`/`ErasedTopic`, targeting (`ActionTarget`, `AdapterTarget`, `AdapterControl`), `Bus`/`BusTyped`, `Adapter`/`AdapterHandle`/`StartPolicy` + `AdapterManager`, `Extensions`, the shared `Context`, `ActionStatic`, typed settings (`Settings`, `ActionSettings`), the shared runtime core (`Hooks`, `ChannelBus`, `CoreMsg`, `CoreRuntime`, `ActionSink`), logging (`init`, `init_with`, `init_layered` for a platform's own extra layer) | `deck-macros` |
 | `crates/deck-macros` | Proc macro `#[derive(ActionSettings)]` (read a struct from a button's settings) | — |
 | `crates/deck-input` | Keyboard/mouse simulation (`InputCombo`, `Key`, `Modifiers`, parser, Windows executor) + `InputAdapter` / `InputBusExt`. `build.rs` generates the `Key` enum (scan codes). | `deck-core` |
-| `crates/streamdeck-lib` | Stream Deck protocol (`SdClient`, `incoming`/`outgoing`), per-key `Action` trait + `ActionFactory`, action manager, threaded runtime, launch args, PI datasource helpers, `GlobalSettings`, hooks | `deck-core`, `deck-input`, `streamdeck-views-macros` |
+| `crates/streamdeck-lib` | Stream Deck protocol (`SdClient`, `incoming`/`outgoing`), per-key `Action` trait + `ActionFactory`, action manager, threaded runtime, launch args, PI datasource helpers, `GlobalSettings`, hooks. Example: `hello_streamdeck` (the Stream Deck half). | `deck-core`, `deck-input`, `streamdeck-views-macros` |
 | `crates/streamdeck-views-macros` | Proc macros (`simple_action_factory!`, `#[view]` for protocol enums) | — |
-| `crates/macrodeck-lib` | Macro Deck 3: `Action` trait (`actions` kind: execute, dynamic options, button state, button icon), `VariableProvider` (`variables` kind), `EventProvider` (`events` kind), `SetupFlow` (`config-flow` kind) + config entries, the manifest icon (`icons` kind), `DeviceProvider` + `Device` (`device-provider` kind: sessions, surfaces, key images, presses), `Layout` (`layout-provider` kind), log forwarding (`init`, `host_log_layer`), `Plugin` builder, `MdClient` (`host.invoke`), `MdContextExt`, hooks, runtime thread + threaded session (bootstrap, WebSocket, reconnect/resume, health routes, host-process watch). No async runtime. Examples: `hello_plugin` + scripted `mock_host`. | `deck-core`, `deck-input`, `macrodeck-macros` |
+| `crates/macrodeck-lib` | Macro Deck 3: `Action` trait (`actions` kind: execute, dynamic options, button state, button icon), `VariableProvider` (`variables` kind), `EventProvider` (`events` kind), `SetupFlow` (`config-flow` kind) + config entries, the manifest icon (`icons` kind), `DeviceProvider` + `Device` (`device-provider` kind: sessions, surfaces, key images, presses), `Layout` (`layout-provider` kind), log forwarding (`init`, `host_log_layer`), `Plugin` builder, `MdClient` (`host.invoke`), `MdContextExt`, hooks, runtime thread + threaded session (bootstrap, WebSocket, reconnect/resume, health routes, host-process watch). No async runtime. Examples: `hello_plugin` (the Macro Deck half) + scripted `mock_host`. | `deck-core`, `deck-input`, `macrodeck-macros` |
 | `crates/macrodeck-macros` | Proc macro `#[derive(ActionParams)]` (declare a Macro Deck action's form from its settings struct) | — |
+| `examples/hello-shared` | The shared half of the hello example: topic + adapter, extensions, typed settings. Depends on `deck-core` only, so the compiler keeps it platform-neutral; both hello examples use it (dev-dependency). Not published. | `deck-core` |
+
+**Examples.** The hello plugin is written once per platform on a shared crate: `examples/hello-shared` (shared), `crates/streamdeck-lib/examples/hello_streamdeck.rs` (Stream Deck; not `hello_plugin`, which would overwrite the Macro Deck one in `target/debug/examples/`), `crates/macrodeck-lib/examples/hello_plugin.rs` (Macro Deck, the one `mock_host` drives). Code both platforms can run goes into `hello-shared`; each file's header and `main` mark what is shared and what is platform code. Keep it that way when adding to them.
 
 **Rules for the split:**
 
@@ -137,7 +140,7 @@ Same shape as `streamdeck-lib`, so the two read alike:
 ```bash
 cargo test -p macrodeck-lib                                  # unit tests, including the spec drift tests
 cargo build -p macrodeck-lib --examples
-cargo run -p macrodeck-lib --example mock_host -- target/debug/examples/hello_plugin.exe   # scripted host, 81 checks
+cargo run -p macrodeck-lib --example mock_host -- target/debug/examples/hello_plugin.exe   # scripted host, 82 checks
 # official suite (needs `dotnet tool install --global MacroDeck.Plugin.Cli`). The mock host copies
 # examples/bundle/ (manifest.json, icon.svg) next to the exe; against the bare executable:
 macrodeck-plugin test --executable <absolute path to hello_plugin.exe>
@@ -154,10 +157,18 @@ macrodeck-plugin test --artifact <absolute path to hello.macroDeckPlugin>
 
 A plugin is built on four pillars:
 
-1. **Actions** — Per-key logic. Each Stream Deck key using an action gets its own instance. Lives in `src/actions/`.
-2. **Adapters** — Background workers (threads) for I/O, polling, or long-running tasks. Lives in `src/adapters/` (create when needed).
-3. **State (Extensions)** — Shared state stores registered at startup, accessed anywhere via `cx.try_ext::<T>()`. Lives in `src/state/`.
-4. **Topics (Pub/Sub)** — Typed event channels that decouple components. Defined in `src/topics.rs`.
+1. **Actions** — Per-key logic. Each Stream Deck key using an action gets its own instance. Lives in `src/actions/`. *Platform code.*
+2. **Adapters** — Background workers (threads) for I/O, polling, or long-running tasks. Lives in `src/adapters/` (create when needed). *Shared: runs on both platforms.*
+3. **State (Extensions)** — Shared state stores registered at startup, accessed anywhere via `cx.try_ext::<T>()`. Lives in `src/state/`. *Shared.*
+4. **Topics (Pub/Sub)** — Typed event channels that decouple components. Defined in `src/topics.rs`. *Shared.*
+
+### Shared and platform code
+
+| Shared (`deck-core`, `deck-input`; same on both) | Stream Deck only | Macro Deck only |
+|---|---|---|
+| Topics, `Bus`/`BusTyped`, adapters, extensions, `cx.bus()`, `cx.try_ext()`, `#[derive(ActionSettings)]` / `Settings` (reading values), input simulation (`InputAdapter`, `InputBusExt`), `init` logging, `ActionStatic` | `Action` per key (`&mut self`), `cx.sd()`, `cx.globals()`, `cx.sdpi()`, property inspector HTML, SD `HookEvent`, `manifest.json` in `.sdPlugin` | `Action` shared (`&self`, `definition`/`execute`/…), `cx.md()`, `Param` / `#[derive(ActionParams)]`, variables, events, setup flows, devices, layouts, MD `HookEvent` |
+
+A plugin for both platforms puts the shared column in a crate of its own that depends on `deck-core` (and `deck-input`) at the **same git tag** as the platform crates, so the tree holds one copy; each platform crate holds its actions, forms and `main` and registers the shared adapters and extensions. `examples/hello-shared` with the two hello examples is the reference.
 
 ```
 ┌─────────────┐     publish_t()     ┌──────────┐
@@ -217,10 +228,10 @@ impl Action for MyAction {
         &[/* crate::topics::MY_TOPIC.name */]
     }
 
-    fn will_appear(&mut self, cx: &Context, ev: &WillAppear) { /* init key */ }
-    fn did_receive_settings(&mut self, cx: &Context, ev: &DidReceiveSettings) { /* settings changed */ }
-    fn key_down(&mut self, cx: &Context, ev: &KeyDown) { /* press */ }
-    fn key_up(&mut self, cx: &Context, ev: &KeyUp) { /* release */ }
+    fn will_appear(&mut self, cx: &Context, ev: &incoming::WillAppear) { /* init key */ }
+    fn did_receive_settings(&mut self, cx: &Context, ev: &incoming::DidReceiveSettings) { /* settings changed */ }
+    fn key_down(&mut self, cx: &Context, ev: &incoming::KeyDown) { /* press */ }
+    fn key_up(&mut self, cx: &Context, ev: &incoming::KeyUp) { /* release */ }
 
     fn on_notify(&mut self, cx: &Context, ctx_id: &str, event: &ErasedTopic) {
         if let Some(payload) = event.downcast(crate::topics::MY_TOPIC) {
@@ -243,8 +254,11 @@ impl Action for MyAction {
 | `property_inspector_did_appear` | PI opened |
 | `did_receive_sdpi_request` | PI datasource request |
 | `did_receive_property_inspector_message` | Raw PI → plugin message |
+| `on_global_event` | Every Stream Deck event, unfiltered |
 | `on_notify` | Topic event received |
 | `init` / `teardown` | Instance created/destroyed |
+
+Event views (`incoming::KeyDown`, …) expose their payload fields directly as references: `ev.context`, `ev.settings`, `*ev.ticks`.
 
 **Action ID convention:** always `constcat::concat!(PLUGIN_ID, ".action-name")` so the ID matches the manifest UUID.
 
@@ -262,12 +276,12 @@ struct MySettings {
     cached_label: Option<String>,   // not a setting
 }
 
-fn will_appear(&mut self, cx: &Context, ev: &WillAppear) {
+fn will_appear(&mut self, cx: &Context, ev: &incoming::WillAppear) {
     self.settings = Settings::from(ev.settings).parse();
 }
 ```
 
-Field types: `String`, `bool`, integers, `f64`, `PathBuf`, and `Option` of them. The same derive works in a Macro Deck plugin, so settings structs can live in code shared by both.
+Field types: `String`, `bool`, integers, `f64`, `PathBuf`, and `Option` of them; a string literal default converts into the field type (`default = "on"`). The derive is shared: the same struct reads a Macro Deck action's parameters, so settings structs can live in code shared by both (`hello-shared`'s `GreetSettings`). Declaring the form is not: a PI on Stream Deck, `#[derive(ActionParams)]` on Macro Deck.
 
 ### Adapters
 
@@ -317,8 +331,8 @@ impl Adapter for MyAdapter {
 | Policy | Behavior |
 |--------|----------|
 | `Eager` | Starts immediately when the plugin starts |
-| `OnAppLaunch` | Starts when the monitored application launches (`ApplicationsToMonitor` in the manifest) |
-| `Manual` | Started/stopped programmatically |
+| `OnAppLaunch` | Stream Deck: starts when the monitored application launches (`ApplicationsToMonitor` in the manifest). Macro Deck: never by itself |
+| `Manual` | Started/stopped programmatically (`bus.adapter(AdapterControl::Start(..))`) |
 
 ### State (Extensions)
 
@@ -383,25 +397,28 @@ fn on_notify(&mut self, cx: &Context, ctx_id: &str, event: &ErasedTopic) {
 |--------|---------|
 | `bus.publish_t(topic, val)` | All actions + adapters subscribed to the topic |
 | `bus.action_notify_all_t(topic, val)` | All action instances |
-| `bus.action_notify_context_t(ctx, topic, val)` | A specific key instance |
+| `bus.action_notify_context_t(ctx, topic, val)` | A specific key instance (Stream Deck only) |
 | `bus.action_notify_id_t(action_id, topic, val)` | All instances of one action type |
 | `bus.adapters_notify_all_t(topic, val)` | All adapters |
 
 ### Context (`cx: &Context`)
 
-Available in all action methods and adapter `start`.
+Available in all action methods and adapter `start`. One concrete type on both platforms; the platform methods come from an extension trait in the prelude.
 
-| Method | Returns | Purpose |
-|--------|---------|---------|
-| `cx.sd()` | `&SdClient` | Send commands to Stream Deck |
-| `cx.bus()` | `Arc<dyn Bus>` | Publish topics, notify actions/adapters |
-| `cx.globals()` | `GlobalSettings` | Read/write plugin-wide settings |
-| `cx.try_ext::<T>()` | `Option<Arc<T>>` | Access registered extensions |
-| `cx.sdpi()` | `Sdpi` | Reply to PI datasource requests |
+| Method | Returns | Purpose | Where |
+|--------|---------|---------|-------|
+| `cx.bus()` | `Arc<dyn Bus>` | Publish topics, notify actions/adapters | shared |
+| `cx.try_ext::<T>()` | `Option<Arc<T>>` | Access registered extensions | shared |
+| `cx.sd()` | `&SdClient` | Send commands to Stream Deck | Stream Deck (`SdContextExt`) |
+| `cx.globals()` | `GlobalSettings` | Read/write plugin-wide settings | Stream Deck |
+| `cx.sdpi()` | `Sdpi` | Reply to PI datasource requests | Stream Deck |
+| `cx.md()` | `&MdClient` | Call the Macro Deck host | Macro Deck (`MdContextExt`) |
 
 **SdClient methods:**
 ```rust
 cx.sd().set_title(ctx_id, Some("Title".into()), None, None);
+cx.sd().set_title_simple(ctx_id, "Title");
+cx.sd().set_state(ctx_id, 1);
 cx.sd().set_image(ctx_id, Some("imgs/icon".into()), None, None);
 cx.sd().set_image_b64(ctx_id, base64_string);
 cx.sd().show_ok(ctx_id);
@@ -509,7 +526,7 @@ cx.sd().set_image_b64(ctx_id, canvas.finish().to_base64()?);
 
 ## Building a Macro Deck plugin
 
-Same layout as a Stream Deck plugin (`src/actions/`, `src/adapters/`, `src/state/`, `src/topics.rs`); adapters, state and topics are written exactly as above and work on both platforms. What differs is the action and the entry point:
+Same layout as a Stream Deck plugin (`src/actions/`, `src/adapters/`, `src/state/`, `src/topics.rs`); adapters, state, topics and typed settings are written exactly as above and work on both platforms (see "Shared and platform code"). What differs is the action and the entry point:
 
 ```rust
 use macrodeck_lib::prelude::*;
@@ -634,7 +651,7 @@ impl Action for ToggleLight {
 
 `#[param(..)]` options: `label`, `description`, `placeholder`, `required`, `searchable`, `only_when("parameter", "value", ..)` and one editor: `text`, `multiline`, `number`, `toggle`, `dynamic`, `color`, `file`, `folder`, `slider(min = .., max = ..)`, `choices("value" = "Label", ..)`. Without an editor the field type picks one. State ids are persisted in the user's profile: stable lowercase kebab-case, never renamed. Icon bytes are uploaded over the protocol's asset pipeline by the runtime; `icon_content` just returns them.
 
-`examples/hello_plugin.rs` has a complete action using all of this.
+`crates/macrodeck-lib/examples/hello_plugin.rs` has a complete action using all of this.
 
 ### Variables
 
@@ -794,7 +811,7 @@ if let Some(session) = cx.md().device_session(serial) {
 | `key_image_changed` | the picture of one key changed (sessions with key images only) |
 | `session_closed` | closed by the host, replaced by a new session, or the connection dropped |
 
-Hardware that cannot take finished pictures leaves `key_images` out and draws `surface_changed` itself: `surface.widgets` carry position, size, `appearance` (label, colours, `icon_id`) and `supported_interactions`; `cx.md().device_icon(&session.id, icon_id, Some(72), known_etag)` fetches an icon. `cx.md().device_interaction(..)` reports anything other than a grid key (the host runs only the four press kinds today; dials and touch are answered `NotSupported`). `examples/hello_plugin.rs` has a pad without hardware that uses all of this.
+Hardware that cannot take finished pictures leaves `key_images` out and draws `surface_changed` itself: `surface.widgets` carry position, size, `appearance` (label, colours, `icon_id`) and `supported_interactions`; `cx.md().device_icon(&session.id, icon_id, Some(72), known_etag)` fetches an icon. `cx.md().device_interaction(..)` reports anything other than a grid key (the host runs only the four press kinds today; dials and touch are answered `NotSupported`). `crates/macrodeck-lib/examples/hello_plugin.rs` has a pad without hardware that uses all of this.
 
 ### Plugin icon
 
@@ -842,7 +859,7 @@ cargo release patch                     # or: minor, major
 
 **Do not** edit `CHANGELOG.md` by hand — it is overwritten each release.
 
-> Note: the framework crates are consumed by plugins as **git dependencies pinned to a tag**. Cargo picks the package by name out of the workspace repo, e.g. `streamdeck-lib = { git = "https://github.com/veelume/deck-kit", tag = "v0.6.0" }`. All crates share one version and one `v<version>` tag (`release.toml`: `shared-version`, `consolidate-commits`). Cutting a release is what lets a plugin bump to new framework features. Depend only on the platform crate (`streamdeck-lib` / `macrodeck-lib`); use `deck-core` items through its re-exports so the tree never contains two copies of `deck-core`.
+> Note: the framework crates are consumed by plugins as **git dependencies pinned to a tag**. Cargo picks the package by name out of the workspace repo, e.g. `streamdeck-lib = { git = "https://github.com/veelume/deck-kit", tag = "v0.7.0" }`. All crates share one version and one `v<version>` tag (`release.toml`: `shared-version`, `consolidate-commits`). Cutting a release is what lets a plugin bump to new framework features. Depend only on the platform crate (`streamdeck-lib` / `macrodeck-lib`); use `deck-core` items through its re-exports so the tree never contains two copies of `deck-core`. The one exception is a crate shared by a Stream Deck and a Macro Deck plugin: it depends on `deck-core` directly, at the same tag as the platform crates.
 
 ---
 
