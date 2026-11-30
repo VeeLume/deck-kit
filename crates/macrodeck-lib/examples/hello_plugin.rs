@@ -3,7 +3,8 @@
 //! adapter (a plain `deck-core` adapter that would run unchanged on Stream Deck), an
 //! action with dynamic options, button state and icon, one that asks the pressing client
 //! to pick something, variables (one of them writable), an event raised when a light is
-//! toggled, a setup flow whose stored entry a hook reads, and logs forwarded to the host.
+//! toggled, a setup flow whose stored entry a hook reads, logs forwarded to the host, and a
+//! device: a pad without hardware, with a layout that asks for key images.
 //! `examples/bundle/` holds its manifest and icon.
 //!
 //! Run it against the scripted mock host:
@@ -139,6 +140,117 @@ impl Action for PickTrack {
         ) {
             Ok(()) => ActionResult::Success,
             Err(e) => ActionResult::failed_with(ActionError::Unavailable, e.message),
+        }
+    }
+}
+
+// ---- a device: a 2x3 pad without hardware -----------------------------------
+
+/// The pad's serial number: what a device is registered under.
+const PAD: &str = "DEMO-PAD-1";
+/// Its layout's local id; Macro Deck knows it as `com.example.hello-rust::demo-pad`.
+const PAD_LAYOUT: &str = "demo-pad";
+
+/// What the pad would show. A real plugin keeps its open HID handles in such an extension.
+#[derive(Default)]
+pub struct PadKeys(Mutex<std::collections::HashMap<(u32, u32), Vec<u8>>>);
+
+fn pad_layout() -> Layout {
+    Layout::new(PAD_LAYOUT, "Demo pad")
+        .grid(
+            LayoutGrid::new(2, 3)
+                .key_size(72, 72)
+                .max_widget_size(1, 1)
+                .key_images(KeyImageFormat::jpeg().rotated(180)),
+        )
+        .visuals(LayoutVisuals::new().static_icons().screen_savers(false))
+}
+
+/// Renders the pad's sessions. With key images there is nothing to draw: each picture
+/// arrives finished, in the size and encoding the hardware takes.
+struct PadProvider;
+
+impl DeviceProvider for PadProvider {
+    fn session_opened(&self, _cx: &Context, session: &DeviceSession) -> Result<(), String> {
+        if session.provider_device_id != PAD {
+            return Err("No such pad.".into());
+        }
+        tracing::info!(
+            key_images = session.key_images.is_some(),
+            "pad session opened"
+        );
+        Ok(())
+    }
+
+    fn surface_changed(&self, _cx: &Context, _session: &DeviceSession, surface: &DeviceSurface) {
+        tracing::info!(
+            revision = surface.revision,
+            widgets = surface.widgets.len(),
+            "pad surface"
+        );
+    }
+
+    fn key_image_changed(&self, cx: &Context, _session: &DeviceSession, image: &KeyImage) {
+        // Here a hardware plugin writes the bytes to the key.
+        tracing::info!(
+            bytes = image.bytes.len(),
+            "pad key {},{} r{}",
+            image.row,
+            image.column,
+            image.revision
+        );
+        if let Some(keys) = cx.try_ext::<PadKeys>() {
+            let mut keys = keys.0.lock().unwrap();
+            keys.insert((image.row, image.column), image.bytes.clone());
+        }
+    }
+
+    fn session_closed(&self, cx: &Context, _session: &DeviceSession, reason: Option<&str>) {
+        tracing::info!(reason = reason.unwrap_or("-"), "pad session closed");
+        if let Some(keys) = cx.try_ext::<PadKeys>() {
+            keys.0.lock().unwrap().clear();
+        }
+    }
+}
+
+/// Presses a key of the pad, as its hardware would report one.
+#[derive(Default)]
+pub struct PressPadKey;
+
+impl ActionStatic for PressPadKey {
+    const ID: &'static str = "press-pad-key";
+}
+
+impl Action for PressPadKey {
+    fn id(&self) -> &str {
+        Self::ID
+    }
+
+    fn definition(&self) -> ActionDefinition {
+        ActionDefinition::new("Press a pad key")
+            .param(Param::number("row", "Row").default_value(0))
+            .param(Param::number("column", "Column").default_value(0))
+    }
+
+    fn execute(&self, cx: &Context, req: &ExecuteRequest) -> ActionResult {
+        let cell = |name: &str| {
+            req.parameters
+                .get(name)
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32
+        };
+        let (row, column) = (cell("row"), cell("column"));
+        let Some(session) = cx.md().device_session(PAD) else {
+            return ActionResult::failed_with(ActionError::NotConnected, "The pad has no session.");
+        };
+        // An adapter reading the hardware does exactly this on key down and key up.
+        let pressed = cx.md().device_key_down(&session.id, row, column);
+        let released = cx.md().device_key_up(&session.id, row, column);
+        match (pressed, released) {
+            (Err(e), _) | (_, Err(e)) => ActionResult::failed(e.message),
+            (Ok(Some(InteractionResult::Accepted)), _) => ActionResult::Success,
+            (Ok(None), _) => ActionResult::failed("Nothing on that key reacts to a press."),
+            (Ok(Some(refused)), _) => ActionResult::failed(format!("Refused: {refused:?}")),
         }
     }
 }
@@ -476,6 +588,19 @@ fn main() -> anyhow::Result<()> {
     tracing::info!(plugin = PLUGIN_ID, "starting");
 
     let hooks = AppHooks::new().append(|cx, ev| match ev {
+        // Once, when the hardware is found: the runtime offers the device to every session.
+        // Nothing is connected yet, so this only records it and does not block.
+        HookEvent::Init => {
+            let pad = Device::new(PAD, "Demo pad")
+                .model("Pad 2x3")
+                .manufacturer("Example")
+                .layout(PAD_LAYOUT)
+                .keys(6)
+                .supports_images();
+            if let Err(e) = cx.md().register_device(pad) {
+                tracing::warn!("pad not registered: {e}");
+            }
+        }
         HookEvent::SessionOpened { resumed, .. } => {
             tracing::info!(resumed, "hook: session opened");
             load_bridge(cx);
@@ -490,6 +615,9 @@ fn main() -> anyhow::Result<()> {
         .add_action(Wait)
         .add_action(ToggleLight)
         .add_action(PickTrack)
+        .add_action(PressPadKey)
+        .add_layout(pad_layout())
+        .device_provider(PadProvider)
         .add_variables(HelloVariables)
         .add_events(HelloEvents)
         .setup_flow(SetupFlowProvider::new(BridgeSetup::default).single_entry())
@@ -497,6 +625,7 @@ fn main() -> anyhow::Result<()> {
         .add_extension(Arc::new(Stats::default()))
         .add_extension(Arc::new(Lights::default()))
         .add_extension(Arc::new(Dimmer(Mutex::new(80.0))))
+        .add_extension(Arc::new(PadKeys::default()))
         .set_hooks(hooks);
     run_plugin(plugin)
 }

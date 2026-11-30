@@ -8,13 +8,12 @@
 use deck_core::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::path::{Component, Path};
 
 use crate::capability::actions::CancelToken;
 use crate::capability::{Capability, parse_op};
 use crate::md_protocol::wire::{
-    CapabilityInvoke, DeclaredCapability, ProtocolError, VersionRange, to_data,
+    CapabilityInvoke, DeclaredCapability, ProtocolError, VersionRange, content_hash, to_data,
 };
 use crate::md_protocol::{MdClient, asset_kinds};
 
@@ -78,10 +77,7 @@ impl PluginIcon {
     }
 
     fn new(bytes: Vec<u8>, media_type: &'static str) -> Self {
-        let content_hash = Sha256::digest(&bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let content_hash = content_hash(&bytes);
         Self {
             bytes,
             media_type,
@@ -186,7 +182,8 @@ mod tests {
         write_manifest("img/logo.PNG").unwrap();
         let icon = PluginIcon::from_manifest(&dir).expect("an icon");
         assert_eq!(icon.media_type, "image/png", "the extension, in any case");
-        assert_eq!(icon.content_hash.len(), 64);
+        assert_eq!(icon.content_hash.len(), "sha256:".len() + 64);
+        assert!(icon.content_hash.starts_with("sha256:"));
 
         for bad in ["img/logo.bmp", "../logo.png", "missing.svg"] {
             write_manifest(bad).unwrap();

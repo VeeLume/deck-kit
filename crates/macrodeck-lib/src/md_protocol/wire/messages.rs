@@ -57,6 +57,9 @@ pub enum PluginMessage {
     AssetChunk { payload: AssetChunkPayload },
     #[serde(rename = "asset.commit")]
     AssetCommit { payload: AssetCommitPayload },
+    /// Acknowledges one step of a transfer the host sends (`host.asset.*`).
+    #[serde(rename = "host.asset.ack")]
+    HostAssetAck { payload: HostAssetAckPayload },
     /// The envelope carries the error.
     #[serde(rename = "protocol.error")]
     ProtocolError,
@@ -77,6 +80,7 @@ impl PluginMessage {
             | Self::SessionGoodbye { .. }
             | Self::FlowPause { .. }
             | Self::FlowResume { .. }
+            | Self::HostAssetAck { .. }
             | Self::ProtocolError => true,
             Self::SessionHello { .. }
             | Self::CapabilityDeclare { .. }
@@ -247,13 +251,22 @@ pub struct AssetCommitPayload {
     pub asset_id: String,
 }
 
+/// `HostAssetAckPayload`: `index` only when a chunk is acknowledged.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostAssetAckPayload {
+    pub asset_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<u64>,
+    pub accepted: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Host → plugin
 // ---------------------------------------------------------------------------
 
-/// A message the host sends. Types this crate does not handle (the `host.asset.*`
-/// upload to the plugin) parse as [`Unknown`](Self::Unknown) and are answered with
-/// `UNKNOWN_MESSAGE_TYPE`.
+/// A message the host sends. A type this crate does not know parses as
+/// [`Unknown`](Self::Unknown) and is answered with `UNKNOWN_MESSAGE_TYPE`.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 pub enum HostMessage {
@@ -304,11 +317,63 @@ pub enum HostMessage {
         #[serde(default, deserialize_with = "or_default")]
         payload: AssetAckPayload,
     },
+    /// Bytes the host sends the plugin (an icon, a key image), announced by the result of
+    /// the host call that asked for them.
+    #[serde(rename = "host.asset.begin")]
+    HostAssetBegin {
+        #[serde(default, deserialize_with = "or_default")]
+        payload: HostAssetBeginPayload,
+    },
+    #[serde(rename = "host.asset.chunk")]
+    HostAssetChunk {
+        #[serde(default, deserialize_with = "or_default")]
+        payload: HostAssetChunkPayload,
+    },
+    #[serde(rename = "host.asset.commit")]
+    HostAssetCommit {
+        #[serde(default, deserialize_with = "or_default")]
+        payload: HostAssetCommitPayload,
+    },
     /// The envelope carries the error.
     #[serde(rename = "protocol.error")]
     ProtocolError,
     #[serde(other)]
     Unknown,
+}
+
+/// `HostAssetBeginPayload`: `asset_id` is the `transferId` of the host call's result.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HostAssetBeginPayload {
+    pub asset_id: String,
+    pub kind: String,
+    pub mime_type: String,
+    pub total_bytes: u64,
+    pub content_hash: String,
+}
+
+/// `HostAssetChunkPayload`: `data` is base64.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HostAssetChunkPayload {
+    pub asset_id: String,
+    pub index: u64,
+    pub data: String,
+}
+
+/// `HostAssetCommitPayload`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HostAssetCommitPayload {
+    pub asset_id: String,
+}
+
+/// One step of a host → plugin transfer.
+#[derive(Debug)]
+pub enum HostAssetStep {
+    Begin(HostAssetBeginPayload),
+    Chunk(HostAssetChunkPayload),
+    Commit(HostAssetCommitPayload),
 }
 
 /// `SessionWelcomePayload`.
@@ -418,6 +483,11 @@ pub enum Incoming {
         target: String,
     },
     Invoke(Invocation),
+    /// One step of a `host.asset.*` transfer; `id` is what its ack answers.
+    HostAsset {
+        id: String,
+        step: HostAssetStep,
+    },
     Unknown {
         id: String,
     },
@@ -484,6 +554,18 @@ impl From<Envelope<HostMessage>> for Incoming {
                 idempotency_key,
                 call: payload,
             }),
+            (HostMessage::HostAssetBegin { payload }, _) => Self::HostAsset {
+                id,
+                step: HostAssetStep::Begin(payload),
+            },
+            (HostMessage::HostAssetChunk { payload }, _) => Self::HostAsset {
+                id,
+                step: HostAssetStep::Chunk(payload),
+            },
+            (HostMessage::HostAssetCommit { payload }, _) => Self::HostAsset {
+                id,
+                step: HostAssetStep::Commit(payload),
+            },
             // A reply that names nothing to reply to.
             (
                 HostMessage::HostResult { .. }
@@ -602,9 +684,10 @@ mod tests {
         assert!(
             matches!(incoming(json!({"type":"bogus.thing","id":"b","payload":{"x":[1]}})), Incoming::Unknown { id } if id == "b")
         );
-        assert!(
-            matches!(incoming(json!({"type":"host.asset.begin","id":"h"})), Incoming::Unknown { id } if id == "h")
-        );
+        assert!(matches!(
+            incoming(json!({"type":"host.asset.begin","id":"h","payload":{"assetId":"t","totalBytes":3}})),
+            Incoming::HostAsset { id, step: HostAssetStep::Begin(b) } if id == "h" && b.asset_id == "t" && b.total_bytes == 3
+        ));
         let r = incoming(
             json!({"type":"capability.declare.ack","id":"1","payload":{"capabilities":[{"kind":"actions","accepted":true},{"kind":"actions","accepted":false}]}}),
         );

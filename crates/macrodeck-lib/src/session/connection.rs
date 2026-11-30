@@ -74,6 +74,9 @@ pub(crate) fn run(d: &SessionDeps, s: &mut Session, resuming: bool) -> anyhow::R
         // A complete re-declaration on the open socket (not a delta).
         let _ = out_tx.send(Envelope::declare(&d.declared()).to_frame());
     }
+    for capability in &d.capabilities {
+        capability.session_opened(&d.cx);
+    }
 
     let end = Connection {
         d,
@@ -91,6 +94,9 @@ pub(crate) fn run(d: &SessionDeps, s: &mut Session, resuming: bool) -> anyhow::R
 
     d.invocations.abandon_all();
     d.client.detach();
+    for capability in &d.capabilities {
+        capability.session_lost(&d.cx);
+    }
     Ok(end)
 }
 
@@ -367,6 +373,10 @@ impl Connection<'_> {
             Incoming::HostError(e) => tracing::warn!(error = %e, "protocol.error from host"),
             Incoming::Cancel { target } => self.d.invocations.cancel(&target),
             Incoming::Invoke(inv) => self.invoke(inv),
+            Incoming::HostAsset { id, step } => {
+                let (asset_id, index, accepted) = self.d.client.receive_asset(step);
+                self.send(Envelope::host_asset_ack(&id, &asset_id, index, accepted));
+            }
             Incoming::Unknown { id } => self.send(Envelope::unknown_type(&id)),
         }
         None

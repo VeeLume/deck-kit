@@ -19,8 +19,10 @@ use crate::bus::{Emitter, RuntimeMsg, SessionEvent};
 use crate::capability::Capability;
 use crate::capability::actions::CancelToken;
 use crate::capability::actions::registry::ActionRegistry;
+use crate::capability::devices::registry::DeviceRegistry;
 use crate::capability::events::registry::EventRegistry;
 use crate::capability::icon::PluginIcon;
+use crate::capability::layouts::registry::LayoutRegistry;
 use crate::capability::setup::registry::SetupRegistry;
 use crate::capability::variables::registry::VariableRegistry;
 use crate::context::{MdContextExt, MdPlatform};
@@ -56,6 +58,11 @@ pub(crate) fn run(plugin: Plugin, cfg: LaunchConfig) -> anyhow::Result<()> {
     // ---------- bus, client, context ----------
     let (rt_tx, rt_rx) = unbounded::<RuntimeMsg>();
     let client = MdClient::new();
+    client.layout_catalog().bind(&cfg.plugin_id);
+    let offers_layouts = !plugin.layouts.is_empty() || plugin.devices.is_some();
+    for layout in plugin.layouts {
+        client.layout_catalog().put(layout);
+    }
     let platform = Arc::new(MdPlatform {
         client: client.clone(),
         data_dir: cfg.data_dir.as_ref().map(PathBuf::from),
@@ -108,6 +115,15 @@ pub(crate) fn run(plugin: Plugin, cfg: LaunchConfig) -> anyhow::Result<()> {
     }
     if let Some(setup) = plugin.setup {
         capabilities.push(Arc::new(SetupRegistry::new(setup)));
+    }
+    // The device kind is bound before the layout kind's `session_opened` asks for it:
+    // with a device provider, layouts and devices are registered by one thread, in order.
+    if let Some(provider) = plugin.devices {
+        let devices = DeviceRegistry::new(client.clone(), provider, name.clone());
+        capabilities.push(Arc::new(devices));
+    }
+    if offers_layouts {
+        capabilities.push(Arc::new(LayoutRegistry::new(client.clone(), name.clone())));
     }
     session::run(&SessionDeps {
         cfg,

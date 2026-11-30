@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) and other coding age
 **deck-kit** is a Rust workspace for building deck-controller plugins. It holds a platform-neutral core and one framework crate per host application:
 
 - **`streamdeck-lib`** — Elgato Stream Deck plugins over the Stream Deck WebSocket API. A plugin runs as a **child process of the Stream Deck application** on **Windows**, communicating over a local WebSocket.
-- **`macrodeck-lib`** — Macro Deck 3 plugins over the out-of-process `macrodeck.plugin.v1` protocol (HTTP bootstrap + WebSocket). Built on `deck-core` like `streamdeck-lib`; `actions`, `variables` and `events` kinds, setup flows (`config-flow`) with their stored config, the plugin icon (`icons`), logs forwarded to the host; passes the official `macrodeck-plugin test` conformance suite.
+- **`macrodeck-lib`** — Macro Deck 3 plugins over the out-of-process `macrodeck.plugin.v1` protocol (HTTP bootstrap + WebSocket). Built on `deck-core` like `streamdeck-lib`; `actions`, `variables` and `events` kinds, setup flows (`config-flow`) with their stored config, the plugin icon (`icons`), hardware devices and their layouts (`device-provider`, `layout-provider`), logs forwarded to the host; passes the official `macrodeck-plugin test` conformance suite.
 
 This file documents two things:
 
@@ -25,7 +25,7 @@ This file documents two things:
 | `crates/deck-input` | Keyboard/mouse simulation (`InputCombo`, `Key`, `Modifiers`, parser, Windows executor) + `InputAdapter` / `InputBusExt`. `build.rs` generates the `Key` enum (scan codes). | `deck-core` |
 | `crates/streamdeck-lib` | Stream Deck protocol (`SdClient`, `incoming`/`outgoing`), per-key `Action` trait + `ActionFactory`, action manager, threaded runtime, launch args, PI datasource helpers, `GlobalSettings`, hooks | `deck-core`, `deck-input`, `streamdeck-views-macros` |
 | `crates/streamdeck-views-macros` | Proc macros (`simple_action_factory!`, `#[view]` for protocol enums) | — |
-| `crates/macrodeck-lib` | Macro Deck 3: `Action` trait (`actions` kind: execute, dynamic options, button state, button icon), `VariableProvider` (`variables` kind), `EventProvider` (`events` kind), `SetupFlow` (`config-flow` kind) + config entries, the manifest icon (`icons` kind), log forwarding (`init`, `host_log_layer`), `Plugin` builder, `MdClient` (`host.invoke`), `MdContextExt`, hooks, runtime thread + threaded session (bootstrap, WebSocket, reconnect/resume, health routes, host-process watch). No async runtime. Examples: `hello_plugin` + scripted `mock_host`. | `deck-core`, `deck-input`, `macrodeck-macros` |
+| `crates/macrodeck-lib` | Macro Deck 3: `Action` trait (`actions` kind: execute, dynamic options, button state, button icon), `VariableProvider` (`variables` kind), `EventProvider` (`events` kind), `SetupFlow` (`config-flow` kind) + config entries, the manifest icon (`icons` kind), `DeviceProvider` + `Device` (`device-provider` kind: sessions, surfaces, key images, presses), `Layout` (`layout-provider` kind), log forwarding (`init`, `host_log_layer`), `Plugin` builder, `MdClient` (`host.invoke`), `MdContextExt`, hooks, runtime thread + threaded session (bootstrap, WebSocket, reconnect/resume, health routes, host-process watch). No async runtime. Examples: `hello_plugin` + scripted `mock_host`. | `deck-core`, `deck-input`, `macrodeck-macros` |
 | `crates/macrodeck-macros` | Proc macro `#[derive(ActionParams)]` (declare a Macro Deck action's form from its settings struct) | — |
 
 **Rules for the split:**
@@ -65,10 +65,10 @@ Same shape as `streamdeck-lib`, so the two read alike:
 
 | streamdeck-lib | macrodeck-lib | Notes |
 |---|---|---|
-| `Plugin` | `Plugin` (+ `.identity(name, version)`, `.add_variables(provider)`, `.add_events(provider)`, `.setup_flow(provider)`) | same builder methods: `add_action`, `add_adapter`, `add_extension`, `set_hooks` |
+| `Plugin` | `Plugin` (+ `.identity(name, version)`, `.add_variables(provider)`, `.add_events(provider)`, `.setup_flow(provider)`, `.add_layout(layout)`, `.device_provider(provider)`) | same builder methods: `add_action`, `add_adapter`, `add_extension`, `set_hooks` |
 | `Action` (per-key instance, `&mut self`) | `Action` (one shared object per type, `&self`, `Send + Sync`) | no per-key instances on Macro Deck: `definition()` + `execute(cx, req) -> ActionResult` |
 | `action_manager` | `capability/actions/` (`registry`, `ops`) | the `actions` capability: declare, describe, execute, options, state, icon; topic fan-out. `ops` holds the typed operation enum `ActionOp` and the result DTOs |
-| `SdClient`, `sd_protocol::{incoming, outgoing}` | `MdClient` (`md_protocol/`), `md_protocol::wire` | `md_protocol/mod.rs` is the generic client (`invoke`, requests, the outbound queue); `catalog.rs` the protocol names it uses (host operations, host APIs, asset kinds); `assets.rs` and `notifications.rs` helpers that belong to no kind. `wire`: `Envelope<M>` around `PluginMessage` (sent) / `HostMessage` (received), serde-tagged by `type`, payloads named after the spec's schemas. `MdClient::invoke(api, op, args)` covers every host API; typed helpers on top (`notify`, `desktop_notification`, `publish_event`, `config_entries` / `config_string` / `config_secret` / `set_config_*`) |
+| `SdClient`, `sd_protocol::{incoming, outgoing}` | `MdClient` (`md_protocol/`), `md_protocol::wire` | `md_protocol/mod.rs` is the generic client (`invoke`, requests, the outbound queue); `catalog.rs` the protocol names it uses (host operations, host APIs, asset kinds); `assets.rs` (uploads over `asset.*`, and receiving what the host sends over `host.asset.*`) and `notifications.rs` helpers that belong to no kind. `wire`: `Envelope<M>` around `PluginMessage` (sent) / `HostMessage` (received), serde-tagged by `type`, payloads named after the spec's schemas. `MdClient::invoke(api, op, args)` covers every host API; typed helpers on top (`notify`, `desktop_notification`, `publish_event`, `config_entries` / `config_string` / `config_secret` / `set_config_*`) |
 | `SdContextExt` (`cx.sd()`, `cx.globals()`, `cx.sdpi()`) | `MdContextExt` (`cx.md()`, `cx.data_dir()`, `cx.is_managed()`) | both on the shared `deck_core::Context` |
 | PI HTML + `sdpi` datasources | `ActionDefinition` + `Param` builders | the host renders the configuration form |
 | `bus` (`RuntimeMsg`) | `bus` (`RuntimeMsg`) | both wrap `deck_core::CoreMsg`; Macro Deck's adds session events and `host.state` pushes instead of SD in/out events |
@@ -79,10 +79,12 @@ Same shape as `streamdeck-lib`, so the two read alike:
 | — | `capability/events/` | the `events` capability at local id `provider`: `describe` (merged catalogue), `options`; occurrences go out as `event.publish` (`cx.md().publish_event`) |
 | global settings + PI | `capability/setup/` | the `config-flow` capability at local id `provider`: one `SetupFlow` per host session (`flow.start` / `flow.submit` / `flow.abandon`); the stored entries are read through the `config` host API |
 | — | `capability/icon.rs` | the `icons` capability at local id `icon`: the manifest's icon, described and uploaded as an `icon` asset on every connect |
+| — (the plugin *is* on the device) | `capability/layouts/` | the `layout-provider` capability at local id `provider`: `describe`, `layouts` answer the catalogue the runtime keeps (`catalog.rs`); registering goes out through the `layouts` host API |
+| — | `capability/devices/` | the `device-provider` capability at local id `provider`, versions 1 to 3: `describe`, `devices` answer the devices the runtime keeps; `session.open` / `session.surface` / `session.key-images` / `session.close` drive the sessions in `hub.rs` and reach the plugin's `DeviceProvider`; registration, presence, interactions, icons and key-image fetches go out through the `devices` host API |
 | `deck_core::init` (log file) | `host_log` (`init`, `init_with`, `host_log_layer`) | the log file plus a `tracing` layer that forwards to the host as `log.publish` batches |
 | — | `capability/mod.rs` (internal) | the trait one capability kind implements and `parse_op`; the session dispatches by `kind` and knows nothing else about it |
 
-**Source layout.** One folder per capability kind under `src/capability/<kind>/`: `mod.rs` the public API (the trait a plugin implements and its types), `ops.rs` the typed operations and wire DTOs, `registry.rs` the `Capability` implementation, `client.rs` the kind's `impl MdClient` helpers (`publish_event`, `config_*`, `refresh_variables`, …) with their argument structs. A kind's code, its host calls included, stays in its folder; `md_protocol/` grows only with protocol-level messages and names, never with a kind's helpers. A single-file kind (`icon.rs`) is fine while it stays small. Everything public is re-exported from the crate root and the prelude, so paths plugins use do not depend on this layout.
+**Source layout.** One folder per capability kind under `src/capability/<kind>/`: `mod.rs` the public API (the trait a plugin implements and its types), `ops.rs` the typed operations and wire DTOs, `registry.rs` the `Capability` implementation, `client.rs` the kind's `impl MdClient` helpers (`publish_event`, `config_*`, `refresh_variables`, …) with their argument structs. A kind's code, its host calls included, stays in its folder; `md_protocol/` grows only with protocol-level messages and names, never with a kind's helpers. A single-file kind (`icon.rs`) is fine while it stays small. State a kind keeps across invocations and shares with its client helpers (the layout catalogue, the devices and their sessions) is a type in the kind's folder (`catalog.rs`, `hub.rs`) held by `MdClient`. Everything public is re-exported from the crate root and the prelude, so paths plugins use do not depend on this layout.
 
 **Threading.** Plain threads, no async runtime.
 
@@ -118,14 +120,21 @@ Same shape as `streamdeck-lib`, so the two read alike:
 - Read the stored config with `cx.md().config_entries()`, `config_string(&entry.id, key)` and, for `Param::secret` / `Param::password` fields, `config_secret` (these block). Read it at `HookEvent::SessionOpened` and again at `HookEvent::ConfigChanged` (the user saved or removed an entry), on a thread of its own. The `config-entries` kind (taking part in storing an entry) is not implemented; the host then stores entries as the flow completed them.
 - The plugin icon is the file `manifest.json` names in `icon` (svg, png, jpg or webp, at most 8 MiB, a path inside the plugin directory); the manifest sits next to the executable. Without a usable one the `icons` kind is not declared.
 - `Param` types are the SDK's `ActionParameterType` names (`String`, `Number`, `Boolean`, `Secret`, `Password`, `Url`, `Choice`, `DynamicChoice`, `Color`, `File`, `Folder`); a slider is a `Number` with `showSlider`.
-- A new capability kind gets its own `capability/<kind>/` folder (see Source layout), implements `capability::Capability` in its `registry.rs`, reads its operations with `capability::parse_op` into a serde-tagged enum like `capability::actions::ops::ActionOp` (with an `#[serde(other)] Unsupported` variant it answers with `ProtocolError::unsupported`), answers with `Serialize` DTOs, and is added to the `capabilities` list in `runtime::run`. The session needs no change. Never handle a kind as ad-hoc JSON in plugin code.
+- Devices: register a device once when the hardware appears (`cx.md().register_device(Device::new(serial, ..))`) and report `set_device_presence(serial, Offline)` when it goes; the runtime keeps the catalogue, offers it again with every session (also while none is open: `Ok(None)`), and answers the host's `devices`. A device `id` is its identity: a serial number, never an index or a handle. Nothing a plugin does deletes a device.
+- `DeviceProvider` methods run on worker threads and may block. For one session they never overlap and arrive in order (a surface or key picture not newer than the last delivered is dropped), because the session delivers under a lock: never call `paint_device_keys` from `surface_changed` or `key_image_changed`. Device sessions are never resumed: a lost connection closes them (`session_closed`) and the host opens new ones.
+- Key images: a layout whose grid has `.key_size(..)` and `.key_images(KeyImageFormat::..)` makes Macro Deck render every key into a finished picture in the hardware's size, encoding, rotation and mirroring; the provider only writes `image.bytes` to the key. The runtime fetches all keys right after `session_opened` when the device uses one of the plugin's own layouts. Without key images the provider draws the `DeviceSurface` itself and fetches icons with `device_icon` / `device_widget_icon`.
+- Report keys with `cx.md().device_key_down(&session.id, row, column)` / `device_key_up(..)`: the runtime finds the widget on the current surface, sends what it reacts to (`Press` then `Release`, or `ShortPress`), and releases the widget the key went down on. Widget ids always come from the current surface. A rejected interaction is normal (nothing ran, the session stays open).
+- A layout's `id` is a model, not a device: stable, never a serial. `Device::layout(local_id)` names one of the plugin's own; the runtime sends the qualified id the host answered. Declare `.max_widget_size(1, 1)` and `screen_savers(false)` for hardware made of separate key displays, and leave `custom_folder_views` unset on a grid with key images.
+- Macro Deck's docs ask a device plugin to list `host:devices` and `host:layouts` in `manifest.json` `permissions` (declared, not enforced).
+- Asset content hashes are `sha256:` plus the lowercase hex digest (`wire::content_hash`), in both directions; the host compares the text on commit.
+- A new capability kind gets its own `capability/<kind>/` folder (see Source layout), implements `capability::Capability` in its `registry.rs`, reads its operations with `capability::parse_op` into a serde-tagged enum like `capability::actions::ops::ActionOp` (with an `#[serde(other)] Unsupported` variant it answers with `ProtocolError::unsupported`), answers with `Serialize` DTOs, and is added to the `capabilities` list in `runtime::run`. A kind that must act when a session opens or drops overrides `Capability::session_opened` / `session_lost` (both run on the session thread: hand host calls to a thread). The session needs no change. Never handle a kind as ad-hoc JSON in plugin code.
 
 **Testing a Macro Deck plugin:**
 
 ```bash
 cargo test -p macrodeck-lib                                  # unit tests, including the spec drift tests
 cargo build -p macrodeck-lib --examples
-cargo run -p macrodeck-lib --example mock_host -- target/debug/examples/hello_plugin.exe   # scripted host, 66 checks
+cargo run -p macrodeck-lib --example mock_host -- target/debug/examples/hello_plugin.exe   # scripted host, 81 checks
 # official suite (needs `dotnet tool install --global MacroDeck.Plugin.Cli`). The mock host copies
 # examples/bundle/ (manifest.json, icon.svg) next to the exe; against the bare executable:
 macrodeck-plugin test --executable <absolute path to hello_plugin.exe>
@@ -726,6 +735,59 @@ let token = cx.md().config_secret(&entry.id, "token")?;          // never log it
 ```
 
 `FlowResult` also has `external(url, resume_step_id)` (OAuth: `FlowContext` carries `redirect_uri`, `state` and, on the resumed step, `authorization_code`), `complete(..).with_value(key, FlowValue::Secret(token))` for values the user never typed, and `complete_without_entry()`. `FlowStep` has `description`, `copy_value`, `instruction_with_values`, `link`, `fields::<T: ActionParams>()` and `advanced(..)`.
+
+### Devices and layouts
+
+A device plugin brings hardware into Macro Deck: a layout says what a model's surface is, a device is one unit of it, and a `DeviceProvider` shows what Macro Deck tells it to. Macro Deck owns the rest (names, startup profiles, device settings) and runs the actions.
+
+```rust
+fn pad_layout() -> Layout {
+    Layout::new("pad-3x5", "Pad")                              // a model, not a device
+        .grid(
+            LayoutGrid::new(3, 5)
+                .key_size(72, 72)
+                .max_widget_size(1, 1)                         // separate key displays
+                .key_images(KeyImageFormat::jpeg().rotated(180)),   // what the hardware takes
+        )
+        .visuals(LayoutVisuals::new().static_icons().animated_icons().borders().screen_savers(false))
+}
+
+struct Pads;
+
+impl DeviceProvider for Pads {
+    fn key_image_changed(&self, cx: &Context, session: &DeviceSession, image: &KeyImage) {
+        // A finished picture for one key, already in the hardware's format.
+        if let Some(pad) = pads(cx).get(&session.provider_device_id) {
+            pad.write_key(image.row, image.column, &image.bytes);
+        }
+    }
+
+    fn session_closed(&self, cx: &Context, session: &DeviceSession, _reason: Option<&str>) {
+        if let Some(pad) = pads(cx).get(&session.provider_device_id) { pad.clear(); }
+    }
+}
+
+Plugin::new().add_layout(pad_layout()).device_provider(Pads)
+
+// in the adapter that watches the hardware:
+cx.md().register_device(Device::new(serial, "Pad").layout("pad-3x5").keys(15).supports_images())?;   // attached
+cx.md().set_device_presence(serial, DevicePresence::Offline)?;                                        // unplugged
+
+// on a key event:
+if let Some(session) = cx.md().device_session(serial) {
+    if down { cx.md().device_key_down(&session.id, row, column)?; }
+    else    { cx.md().device_key_up(&session.id, row, column)?; }
+}
+```
+
+| `DeviceProvider` method | When |
+|--------|------|
+| `session_opened` | the host opened a session for a registered device; `Err(reason)` refuses it. With key images and one of the plugin's own layouts the runtime paints every key right after |
+| `surface_changed` | what the device shows changed: the complete `DeviceSurface` (profile, folder, layout, widgets with resolved labels and colours) |
+| `key_image_changed` | the picture of one key changed (sessions with key images only) |
+| `session_closed` | closed by the host, replaced by a new session, or the connection dropped |
+
+Hardware that cannot take finished pictures leaves `key_images` out and draws `surface_changed` itself: `surface.widgets` carry position, size, `appearance` (label, colours, `icon_id`) and `supported_interactions`; `cx.md().device_icon(&session.id, icon_id, Some(72), known_etag)` fetches an icon. `cx.md().device_interaction(..)` reports anything other than a grid key (the host runs only the four press kinds today; dials and touch are answered `NotSupported`). `examples/hello_plugin.rs` has a pad without hardware that uses all of this.
 
 ### Plugin icon
 

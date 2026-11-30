@@ -6,8 +6,10 @@
 //! does for actions, and registering it in `runtime::run`.
 
 pub(crate) mod actions;
+pub(crate) mod devices;
 pub(crate) mod events;
 pub(crate) mod icon;
+pub(crate) mod layouts;
 pub(crate) mod setup;
 pub(crate) mod variables;
 
@@ -39,6 +41,34 @@ pub(crate) trait Capability: Send + Sync + 'static {
         call: &CapabilityInvoke,
         cancel: &CancelToken,
     ) -> Result<Value, ProtocolError>;
+
+    /// A session just opened (new or resumed) and host calls work. Runs on the session
+    /// thread, which must get back to the socket: hand anything that calls the host to a
+    /// thread of its own.
+    fn session_opened(&self, _cx: &Context) {}
+
+    /// The session dropped; whatever the kind held for it is gone. Runs on the session
+    /// thread.
+    fn session_lost(&self, _cx: &Context) {}
+}
+
+/// A context for tests: a bus nobody drains and a client that is not connected.
+#[cfg(test)]
+pub(crate) fn test_cx() -> Context {
+    use crate::context::MdPlatform;
+    use std::sync::Arc;
+
+    let (tx, _rx) = crossbeam_channel::unbounded::<deck_core::CoreMsg>();
+    Context::new(
+        "com.example.test",
+        deck_core::Extensions::new(),
+        Arc::new(deck_core::ChannelBus::new(tx)),
+        Arc::new(MdPlatform {
+            client: crate::md_protocol::MdClient::new(),
+            data_dir: None,
+            mode: crate::launch::Mode::SelfRegistering,
+        }),
+    )
 }
 
 /// Read an invocation's operation and arguments into the kind's operation enum.

@@ -52,6 +52,36 @@ static ICON_UPLOADS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 /// call the plugin made, answered from `recv` wherever they fall.
 static CONFIG_ENTRY: Mutex<Option<Value>> = Mutex::new(None);
 static CONFIG_CALLS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+/// The `layouts` and `devices` host APIs: every call the plugin made. It registers its
+/// layout and device on each connect, from a thread of its own, so `recv` answers them
+/// wherever they fall.
+static DEVICE_CALLS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+
+/// What the host answers a `layouts` or `devices` call with.
+fn device_api_answer(api: &str, operation: &str, args: &Value) -> Value {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    match (api, operation) {
+        ("layouts", "register") => json!({
+            "layoutId": format!("{PLUGIN_ID}::{}", args["layout"]["id"].as_str().unwrap_or_default()),
+            "providerId": PLUGIN_ID,
+        }),
+        ("devices", "register") => json!({
+            "deviceId": "0195f0aa-0000-7000-8000-00000000d001",
+            "providerDeviceId": args["device"]["id"],
+        }),
+        ("devices", "interaction") => json!({"accepted": true, "unsupported": false}),
+        // Every key has a picture: two bytes that name the cell.
+        ("devices", "key-image") => {
+            let (row, column) = (
+                args["row"].as_u64().unwrap_or(0),
+                args["column"].as_u64().unwrap_or(0),
+            );
+            json!({"row": row, "column": column, "revision": 1, "contentType": "image/jpeg",
+                   "content": STANDARD.encode([row as u8, column as u8])})
+        }
+        _ => Value::Null,
+    }
+}
 
 fn id() -> String {
     uuid::Uuid::now_v7().to_string()
@@ -173,6 +203,15 @@ async fn recv(sock: &mut WebSocket, within: Duration) -> Option<Value> {
                     let _ = send(sock, reply).await;
                     continue;
                 }
+                let api = v["payload"]["api"].as_str().unwrap_or_default().to_string();
+                if v["type"] == "host.invoke" && matches!(api.as_str(), "layouts" | "devices") {
+                    let operation = v["payload"]["operation"].as_str().unwrap_or_default();
+                    let data = device_api_answer(&api, operation, &v["payload"]["arguments"]);
+                    DEVICE_CALLS.lock().unwrap().push(v.clone());
+                    let reply = json!({"type":"host.result","id":id(),"correlationId":v["id"],"payload":{"data":data}});
+                    let _ = send(sock, reply).await;
+                    continue;
+                }
                 if icon_frame {
                     let ack = json!({"type":"asset.ack","id":id(),"correlationId":v["id"],
                         "payload":{"assetId":v["payload"]["assetId"],"accepted":true}});
@@ -274,13 +313,24 @@ async fn main() -> anyhow::Result<()> {
         let caps = req["capabilities"].as_array().cloned().unwrap_or_default();
         let of = |kind: &str| caps.iter().filter(|c| c["kind"] == kind).count();
         r.check(
-            "session request declares four actions, three variables, events and the icon",
-            of("actions") == 4
+            "session request declares five actions, three variables, events, the icon, layouts and devices",
+            of("actions") == 5
                 && of("variables") == 3
                 && of("events") == 1
                 && of("icons") == 1
                 && of("config-flow") == 1
-                && caps.len() == 10,
+                && of("layout-provider") == 1
+                && of("device-provider") == 1
+                && caps.len() == 13,
+            req,
+        );
+        r.check(
+            "the device provider is declared at `provider`, capability versions 1 to 3",
+            caps.iter().any(|c| {
+                c["kind"] == "device-provider"
+                    && c["localId"] == "provider"
+                    && c["versionRange"] == json!({"minimum":1,"maximum":3})
+            }),
             req,
         );
         r.check(
@@ -350,7 +400,7 @@ async fn main() -> anyhow::Result<()> {
         "actions/describe returns the catalogue, correlated",
         res["type"] == "capability.result"
             && res["correlationId"] == inv["id"]
-            && actions.len() == 4
+            && actions.len() == 5
             && actions[0]["parameters"][0]["type"] == "String",
         &res,
     );
@@ -620,7 +670,9 @@ async fn main() -> anyhow::Result<()> {
         begin["type"] == "asset.begin"
             && begin["payload"]["kind"] == "action-icon"
             && begin["payload"]["mimeType"] == "image/png"
-            && begin["payload"]["contentHash"].as_str().map(str::len) == Some(64),
+            && begin["payload"]["contentHash"]
+                .as_str()
+                .is_some_and(|h| h.len() == 71 && h.starts_with("sha256:")),
         &begin,
     );
     send(&mut sock, json!({"type":"asset.ack","id":id(),"correlationId":begin["id"],"payload":{"assetId":asset_id,"accepted":true}})).await?;
@@ -1038,7 +1090,7 @@ async fn main() -> anyhow::Result<()> {
             && described["byteLength"] == icon_svg.len()
             && described["contentHash"]
                 .as_str()
-                .is_some_and(|h| h.len() == 64),
+                .is_some_and(|h| h.len() == 71 && h.starts_with("sha256:")),
         &res,
     );
     {
@@ -1054,6 +1106,276 @@ async fn main() -> anyhow::Result<()> {
             format!("{uploads:?}"),
         );
     }
+
+    // --- a device: registration, a session with key images, a press, a transferred picture
+    {
+        let calls = DEVICE_CALLS.lock().unwrap().clone();
+        let at = |api: &str, op: &str| {
+            calls
+                .iter()
+                .position(|c| c["payload"]["api"] == api && c["payload"]["operation"] == op)
+        };
+        let (layout, device) = (at("layouts", "register"), at("devices", "register"));
+        let layout_args = layout.map(|i| calls[i]["payload"]["arguments"]["layout"].clone());
+        let device_args = device.map(|i| calls[i]["payload"]["arguments"]["device"].clone());
+        r.check(
+            "on connect the plugin registers its layout: a fixed 2x3 grid that asks for key images",
+            layout_args.as_ref().is_some_and(|l| {
+                let grid = &l["regions"][0]["grid"];
+                l["id"] == "demo-pad"
+                    && l["regions"][0]["kind"] == "grid"
+                    && grid["rows"] == 2
+                    && grid["columns"] == 3
+                    && grid["keySize"] == json!({"width":72,"height":72})
+                    && grid["keyImages"]["encoding"] == "jpeg"
+                    && grid["keyImages"]["rotation"] == 180
+                    && l["capabilities"]["visuals"]["screenSavers"] == false
+            }),
+            format!("{layout_args:?}"),
+        );
+        r.check(
+            "then its device, under the layout id the host answered",
+            layout < device
+                && device_args.as_ref().is_some_and(|d| {
+                    d["id"] == "DEMO-PAD-1"
+                        && d["layoutReference"] == format!("{PLUGIN_ID}::demo-pad")
+                        && d["presence"] == "Online"
+                        && d["capabilities"]["keyCount"] == 6
+                }),
+            format!("{device_args:?}"),
+        );
+    }
+    let inv = invoke("device-provider", "provider", "describe", json!({}));
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "device-provider/describe answers the provider and the devices it offers",
+        res["correlationId"] == inv["id"]
+            && res["payload"]["data"]["providerName"] == "Hello Rust"
+            && res["payload"]["data"]["devices"][0]["id"] == "DEMO-PAD-1",
+        &res,
+    );
+    let inv = invoke("layout-provider", "provider", "layouts", json!({}));
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "layout-provider/layouts answers the catalogue",
+        res["correlationId"] == inv["id"]
+            && res["payload"]["data"]["layouts"][0]["id"] == "demo-pad",
+        &res,
+    );
+
+    let device_session = "0195f0aa-0000-7000-8000-00000000d5e5";
+    let inv = invoke(
+        "device-provider",
+        "provider",
+        "session.open",
+        json!({"sessionId":device_session,"deviceId":"0195f0aa-0000-7000-8000-00000000d001",
+               "providerDeviceId":"DEMO-PAD-1","keyImages":{"encoding":"jpeg","rotation":180}}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    {
+        let calls = DEVICE_CALLS.lock().unwrap().clone();
+        let fetched: Vec<Value> = calls
+            .iter()
+            .filter(|c| c["payload"]["operation"] == "key-image")
+            .map(|c| c["payload"]["arguments"].clone())
+            .collect();
+        r.check(
+            "session.open is accepted after the plugin fetched the picture of all six keys",
+            res["correlationId"] == inv["id"]
+                && res["payload"]["data"] == json!({"accepted":true})
+                && fetched.len() == 6
+                && fetched.iter().all(|a| a["sessionId"] == device_session)
+                && fetched.last() == Some(&json!({"sessionId":device_session,"row":1,"column":2})),
+            format!("{res} {fetched:?}"),
+        );
+    }
+    let inv = invoke(
+        "device-provider",
+        "provider",
+        "session.open",
+        json!({"sessionId":"other","deviceId":"x","providerDeviceId":"NOT-A-PAD"}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "a session the provider refuses is answered rejected, with its reason, not as an error",
+        res["correlationId"] == inv["id"]
+            && res.get("error").is_none()
+            && res["payload"]["data"] == json!({"accepted":false,"rejectionReason":"No such pad."}),
+        &res,
+    );
+
+    let inv = invoke(
+        "device-provider",
+        "provider",
+        "session.surface",
+        json!({"sessionId":device_session,"surface":{
+        "revision":1,
+        "profile":{"id":"p1","name":"Demo pad"},
+        "folder":{"id":"f1","name":"Root","parentId":null,"isRoot":true},
+        "layout":{"rows":2,"columns":3,"widgetSpacing":0,"widgetBorderRadius":0,
+                  "backgroundColor":"#000000","layoutReference":format!("{PLUGIN_ID}::demo-pad")},
+        "widgets":[
+            {"id":"w-light","type":"action-button","positionX":1,"positionY":0,"width":1,"height":1,
+             "isPinned":false,"supportedInteractions":["Press","Release","ShortPress","LongPress"],
+             "appearance":{"label":"Light","hasProviderIcon":false,"extraLabels":[],"extra":{}}},
+            {"id":"w-clock","type":"clock","positionX":0,"positionY":1,"width":1,"height":1,
+             "isPinned":false,"supportedInteractions":[]}
+        ]}}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "session.surface is taken",
+        res["type"] == "capability.result"
+            && res["correlationId"] == inv["id"]
+            && res.get("error").is_none(),
+        &res,
+    );
+
+    let before = DEVICE_CALLS.lock().unwrap().len();
+    let inv = invoke(
+        "actions",
+        "press-pad-key",
+        "execute",
+        json!({"parameters":{"row":0,"column":1}}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    {
+        let calls = DEVICE_CALLS.lock().unwrap().clone();
+        let sent: Vec<Value> = calls[before.min(calls.len())..]
+            .iter()
+            .map(|c| c["payload"]["arguments"].clone())
+            .collect();
+        r.check(
+            "a key press reports Press then Release for the widget under that key",
+            res["correlationId"] == inv["id"]
+                && res.get("error").is_none()
+                && sent
+                    == [
+                        json!({"sessionId":device_session,"kind":"Press","widgetId":"w-light"}),
+                        json!({"sessionId":device_session,"kind":"Release","widgetId":"w-light"}),
+                    ],
+            format!("{res} {sent:?}"),
+        );
+    }
+    let before = DEVICE_CALLS.lock().unwrap().len();
+    let inv = invoke(
+        "actions",
+        "press-pad-key",
+        "execute",
+        json!({"parameters":{"row":1,"column":0}}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "a key over a widget that reacts to nothing reports nothing",
+        res["correlationId"] == inv["id"]
+            && res.get("error").is_some()
+            && DEVICE_CALLS.lock().unwrap().len() == before,
+        &res,
+    );
+
+    // A picture too large for a message: the push names a transfer, which follows.
+    let picture: Vec<u8> = (0..=255u8).cycle().take(1500).collect();
+    let picture_hash = {
+        use sha2::{Digest, Sha256};
+        let hex: String = Sha256::digest(&picture)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("sha256:{hex}")
+    };
+    let inv = invoke(
+        "device-provider",
+        "provider",
+        "session.key-images",
+        json!({"sessionId":device_session,"images":[
+            {"row":0,"column":0,"revision":2,"contentType":"image/jpeg","content":"AQIDBA=="},
+            {"row":0,"column":0,"revision":1,"contentType":"image/jpeg","content":"AQ=="},
+            {"row":1,"column":2,"revision":5,"contentType":"image/jpeg","transferId":"transfer-1"}
+        ]}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "session.key-images is answered before the transfer it names arrives",
+        res["type"] == "capability.result"
+            && res["correlationId"] == inv["id"]
+            && res.get("error").is_none(),
+        &res,
+    );
+    {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let begin = json!({"type":"host.asset.begin","id":id(),"payload":{"assetId":"transfer-1","kind":"key-image",
+            "mimeType":"image/jpeg","totalBytes":picture.len(),"contentHash":picture_hash}});
+        send(&mut sock, begin.clone()).await?;
+        let begin_ack = recv(&mut sock, t).await.unwrap_or_default();
+        let mut acks = vec![];
+        for (index, part) in picture.chunks(1000).enumerate() {
+            let chunk = json!({"type":"host.asset.chunk","id":id(),"payload":{"assetId":"transfer-1","index":index,
+                "data":STANDARD.encode(part)}});
+            send(&mut sock, chunk.clone()).await?;
+            acks.push((chunk, recv(&mut sock, t).await.unwrap_or_default()));
+        }
+        let commit =
+            json!({"type":"host.asset.commit","id":id(),"payload":{"assetId":"transfer-1"}});
+        send(&mut sock, commit.clone()).await?;
+        let commit_ack = recv(&mut sock, t).await.unwrap_or_default();
+        let acked = |step: &Value, ack: &Value| {
+            ack["type"] == "host.asset.ack"
+                && ack["correlationId"] == step["id"]
+                && ack["payload"]["assetId"] == "transfer-1"
+                && ack["payload"]["accepted"] == true
+        };
+        r.check(
+            "each host.asset.* step is acknowledged, a chunk with its index, the commit after the hash check",
+            acked(&begin, &begin_ack)
+                && begin_ack["payload"].get("index").is_none()
+                && acks.len() == 2
+                && acks.iter().enumerate().all(|(i, (c, a))| acked(c, a) && a["payload"]["index"] == i)
+                && acked(&commit, &commit_ack),
+            format!("{begin_ack} {acks:?} {commit_ack}"),
+        );
+        let bad = json!({"type":"host.asset.commit","id":id(),"payload":{"assetId":"never-begun"}});
+        send(&mut sock, bad.clone()).await?;
+        let refused = recv(&mut sock, t).await.unwrap_or_default();
+        r.check(
+            "a step of a transfer that never began is refused, not accepted",
+            refused["type"] == "host.asset.ack"
+                && refused["correlationId"] == bad["id"]
+                && refused["payload"]["accepted"] == false,
+            &refused,
+        );
+    }
+    let inv = invoke(
+        "device-provider",
+        "provider",
+        "session.close",
+        json!({"sessionId":device_session,"reason":"device removed"}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    let inv = invoke(
+        "actions",
+        "press-pad-key",
+        "execute",
+        json!({"parameters":{"row":0,"column":1}}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let pressed = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "session.close ends the session: a later key press has none to report to",
+        res["type"] == "capability.result"
+            && res.get("error").is_none()
+            && pressed["correlationId"] == inv["id"]
+            && pressed.get("error").is_some(),
+        format!("{res} {pressed}"),
+    );
 
     // --- events raised by a handler
     {
@@ -1082,8 +1404,38 @@ async fn main() -> anyhow::Result<()> {
         })
     };
     let wait_until = Instant::now() + Duration::from_secs(4);
-    while !logged("bridge configured") && Instant::now() < wait_until {
+    while !(logged("bridge configured") && logged("pad session closed"))
+        && Instant::now() < wait_until
+    {
         let _ = collect(&mut sock, Duration::from_millis(250)).await;
+    }
+    {
+        // What the device provider was told, in the order it logged it.
+        let batches = LOGS.lock().unwrap().clone();
+        let pad: Vec<&str> = batches
+            .iter()
+            .flat_map(|b| b["payload"]["events"].as_array().into_iter().flatten())
+            .filter_map(|e| e["renderedMessage"].as_str())
+            .filter(|m| m.starts_with("pad "))
+            .collect();
+        let expected = [
+            "pad session opened key_images=true",
+            "pad key 0,0 r1 bytes=2",
+            "pad key 0,1 r1 bytes=2",
+            "pad key 0,2 r1 bytes=2",
+            "pad key 1,0 r1 bytes=2",
+            "pad key 1,1 r1 bytes=2",
+            "pad key 1,2 r1 bytes=2",
+            "pad surface revision=1 widgets=2",
+            "pad key 0,0 r2 bytes=4",
+            "pad key 1,2 r5 bytes=1500",
+            "pad session closed reason=device removed",
+        ];
+        r.check(
+            "the provider saw the session in order: first paint, the surface, newer pictures only, the close",
+            pad == expected,
+            format!("{pad:?}"),
+        );
     }
     {
         let batches = LOGS.lock().unwrap().clone();

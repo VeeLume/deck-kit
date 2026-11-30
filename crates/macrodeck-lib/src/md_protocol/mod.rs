@@ -14,7 +14,12 @@ mod catalog;
 mod notifications;
 pub mod wire;
 
+#[cfg(test)]
+pub(crate) use catalog::received_asset_kinds;
 pub(crate) use catalog::{HostOp, asset_kinds, host_apis, host_ops};
+
+use crate::capability::devices::hub::DeviceHub;
+use crate::capability::layouts::catalog::LayoutCatalog;
 
 use crossbeam_channel::{Sender, bounded};
 use serde::Serialize;
@@ -38,6 +43,12 @@ struct Inner {
     pending: Mutex<HashMap<String, Sender<Reply>>>,
     /// What the current session's response advertised.
     limits: RwLock<Limits>,
+    /// Transfers the host sends (`host.asset.*`).
+    inbound: assets::Inbound,
+    /// The layouts the plugin offers (the `layout-provider` kind).
+    layouts: LayoutCatalog,
+    /// The devices the plugin offers and their open sessions (the `device-provider` kind).
+    devices: DeviceHub,
 }
 
 /// Handle for plugin → host calls. Cheap to clone; survives reconnects.
@@ -59,6 +70,14 @@ impl MdClient {
     /// The limits and timeouts of the current (or last) session.
     pub fn limits(&self) -> Limits {
         self.inner.limits.read().unwrap().clone()
+    }
+
+    pub(crate) fn layout_catalog(&self) -> &LayoutCatalog {
+        &self.inner.layouts
+    }
+
+    pub(crate) fn device_hub(&self) -> &DeviceHub {
+        &self.inner.devices
     }
 
     pub(crate) fn set_limits(&self, limits: Limits) {
@@ -167,10 +186,6 @@ impl MdClient {
         self.send(Envelope::new(update).to_frame());
     }
 
-    // ---- config entries (what a setup flow stored) --------------------------
-
-    // ---- typed helpers ---------------------------------------------------
-
     // ---- runtime side ----------------------------------------------------
 
     pub(crate) fn send(&self, frame: Frame) -> bool {
@@ -187,6 +202,7 @@ impl MdClient {
     /// Session ended: refuse new calls and fail the in-flight ones.
     pub(crate) fn detach(&self) {
         *self.inner.link.lock().unwrap() = None;
+        self.reset_assets();
         for (_, tx) in self.inner.pending.lock().unwrap().drain() {
             let _ = tx.send(Err(ProtocolError::new(codes::CANCELLED, "session dropped")));
         }

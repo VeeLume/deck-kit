@@ -31,6 +31,17 @@ pub fn new_id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
+/// The content hash an asset travels under (`AssetContentHash`): `sha256:` and the
+/// lowercase hex digest. The receiving side recomputes it on commit and compares the text.
+pub fn content_hash(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut out = String::from("sha256:");
+    for b in Sha256::digest(bytes) {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
 /// One serialized message on its way to the host, with what backpressure needs to know.
 #[derive(Debug, Clone)]
 pub struct Frame {
@@ -165,6 +176,20 @@ impl Envelope<PluginMessage> {
         }
     }
 
+    /// The answer to one `host.asset.*` step.
+    pub fn host_asset_ack(to: &str, asset_id: &str, index: Option<u64>, accepted: bool) -> Self {
+        Self::reply(
+            PluginMessage::HostAssetAck {
+                payload: HostAssetAckPayload {
+                    asset_id: asset_id.to_string(),
+                    index,
+                    accepted,
+                },
+            },
+            to,
+        )
+    }
+
     pub fn unknown_type(to: &str) -> Self {
         Self::error_reply(
             PluginMessage::ProtocolError,
@@ -203,7 +228,7 @@ impl Envelope<PluginMessage> {
 // Errors and protocol constants
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProtocolError {
     pub code: String,

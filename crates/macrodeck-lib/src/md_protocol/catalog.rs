@@ -13,6 +13,16 @@ pub(crate) mod asset_kinds {
     pub(crate) const ALL: &[&str] = &[ICON, ACTION_ICON];
 }
 
+/// The asset kinds the host sends this crate over `host.asset.*`: an icon of a device's
+/// surface (`icon`, as above) and the picture of one key. The receiver takes a transfer by
+/// its id, whatever its kind.
+#[cfg(test)]
+pub(crate) mod received_asset_kinds {
+    pub(crate) const KEY_IMAGE: &str = "key-image";
+
+    pub(crate) const ALL: &[&str] = &[super::asset_kinds::ICON, KEY_IMAGE];
+}
+
 /// One host API operation, as `x-macrodeck-host-operations` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HostOp {
@@ -41,6 +51,17 @@ pub(crate) mod host_ops {
     pub(crate) const CONFIG_GET_SECRET: HostOp = op(super::host_apis::CONFIG, "get-secret");
     pub(crate) const CONFIG_SET_STRING: HostOp = op(super::host_apis::CONFIG, "set-string");
     pub(crate) const CONFIG_SET_SECRET: HostOp = op(super::host_apis::CONFIG, "set-secret");
+    pub(crate) const LAYOUTS_REGISTER: HostOp = op("layouts", "register");
+    pub(crate) const LAYOUTS_UNREGISTER: HostOp = op("layouts", "unregister");
+    pub(crate) const DEVICES_REGISTER: HostOp = op("devices", "register");
+    pub(crate) const DEVICES_UPDATE: HostOp = op("devices", "update");
+    pub(crate) const DEVICES_PRESENCE: HostOp = op("devices", "presence");
+    pub(crate) const DEVICES_UNREGISTER: HostOp = op("devices", "unregister");
+    pub(crate) const DEVICES_INTERACTION: HostOp = op("devices", "interaction");
+    pub(crate) const DEVICES_ICON: HostOp = op("devices", "icon");
+    pub(crate) const DEVICES_WIDGET_ICON: HostOp = op("devices", "widget-icon");
+    pub(crate) const DEVICES_KEY_IMAGE: HostOp = op("devices", "key-image");
+    pub(crate) const DEVICES_CLOSE: HostOp = op("devices", "close");
 
     #[cfg(test)]
     pub(crate) const ALL: &[HostOp] = &[
@@ -55,6 +76,17 @@ pub(crate) mod host_ops {
         CONFIG_GET_SECRET,
         CONFIG_SET_STRING,
         CONFIG_SET_SECRET,
+        LAYOUTS_REGISTER,
+        LAYOUTS_UNREGISTER,
+        DEVICES_REGISTER,
+        DEVICES_UPDATE,
+        DEVICES_PRESENCE,
+        DEVICES_UNREGISTER,
+        DEVICES_INTERACTION,
+        DEVICES_ICON,
+        DEVICES_WIDGET_ICON,
+        DEVICES_KEY_IMAGE,
+        DEVICES_CLOSE,
     ];
 }
 

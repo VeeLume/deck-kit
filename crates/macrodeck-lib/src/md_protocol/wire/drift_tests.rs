@@ -20,7 +20,7 @@ use std::sync::LazyLock;
 use super::*;
 use crate::capability::variables::client::VariablesRefreshArguments;
 use crate::md_protocol::notifications::NotificationArguments;
-use crate::md_protocol::{asset_kinds, host_ops};
+use crate::md_protocol::{asset_kinds, host_ops, received_asset_kinds};
 
 static ASYNCAPI: LazyLock<Value> = LazyLock::new(|| load("asyncapi.yaml"));
 static OPENAPI: LazyLock<Value> = LazyLock::new(|| load("openapi.yaml"));
@@ -301,6 +301,13 @@ fn plugin_messages() -> Vec<PluginMessage> {
                 asset_id: "a".into(),
             },
         },
+        PluginMessage::HostAssetAck {
+            payload: HostAssetAckPayload {
+                asset_id: "a".into(),
+                index: Some(0),
+                accepted: true,
+            },
+        },
         PluginMessage::ProtocolError,
     ];
     // Adding a variant fails to compile here until it is in the list above too.
@@ -322,6 +329,7 @@ fn plugin_messages() -> Vec<PluginMessage> {
             | PluginMessage::AssetBegin { .. }
             | PluginMessage::AssetChunk { .. }
             | PluginMessage::AssetCommit { .. }
+            | PluginMessage::HostAssetAck { .. }
             | PluginMessage::ProtocolError => {}
         }
     }
@@ -420,7 +428,7 @@ fn host_api_calls_match_the_spec() {
 // ---------------------------------------------------------------------------
 
 /// Host messages this crate does not handle; they are answered `UNKNOWN_MESSAGE_TYPE`.
-const NOT_HANDLED: &[&str] = &["host.asset.begin", "host.asset.chunk", "host.asset.commit"];
+const NOT_HANDLED: &[&str] = &[];
 
 #[test]
 fn what_the_host_sends_parses() {
@@ -462,6 +470,9 @@ fn what_the_plugin_reads_is_in_the_spec() {
     reads_only_spec_fields::<DataPayload>(a, "HostResultPayload");
     reads_only_spec_fields::<HostStatePayload>(a, "HostStatePayload");
     reads_only_spec_fields::<AssetAckPayload>(a, "AssetAckPayload");
+    reads_only_spec_fields::<HostAssetBeginPayload>(a, "HostAssetBeginPayload");
+    reads_only_spec_fields::<HostAssetChunkPayload>(a, "HostAssetChunkPayload");
+    reads_only_spec_fields::<HostAssetCommitPayload>(a, "HostAssetCommitPayload");
     reads_only_spec_fields::<ProtocolError>(a, "ProtocolError");
 
     let envelope: BTreeSet<String> = schema(a, "ProtocolEnvelope")["properties"]
@@ -515,7 +526,7 @@ fn constants_match_the_spec() {
     }
 
     let spec_assets = names(&ASYNCAPI["x-macrodeck-asset-kinds"]);
-    for kind in asset_kinds::ALL {
+    for kind in asset_kinds::ALL.iter().chain(received_asset_kinds::ALL) {
         assert!(
             spec_assets.contains(*kind),
             "{kind} is not an asset kind of the spec"

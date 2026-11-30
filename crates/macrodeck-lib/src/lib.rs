@@ -8,8 +8,9 @@
 //!
 //! Capability kinds: `actions` (execute, dynamic options, button state and icon),
 //! `variables` ([`VariableProvider`]), `events` ([`EventProvider`]), `config-flow`
-//! ([`SetupFlow`], with the stored entries read through [`MdClient`]) and `icons` (the
-//! manifest's icon). [`init`] also forwards the plugin's `tracing` output to the host's
+//! ([`SetupFlow`], with the stored entries read through [`MdClient`]), `icons` (the
+//! manifest's icon), `layout-provider` ([`Layout`]) and `device-provider`
+//! ([`DeviceProvider`]: hardware decks, with surfaces, key images and presses). [`init`] also forwards the plugin's `tracing` output to the host's
 //! log. Passes the official `macrodeck-plugin test` conformance suite.
 
 mod bus;
@@ -36,7 +37,17 @@ pub use crate::capability::actions::{
     CatalogItemKind, ExecuteRequest, IconContent, IconSnapshot, Interactions, OptionsRequest,
     OptionsResult, Param, ParamType, RiskCategory, StateDef, StateSnapshot,
 };
+pub use crate::capability::devices::{
+    Device, DeviceIcon, DeviceInteraction, DevicePresence, DeviceProvider, DeviceRegistration,
+    DeviceSession, DeviceSurface, InteractionKind, InteractionResult, KeyImage, SurfaceAppearance,
+    SurfaceFolder, SurfaceLabel, SurfaceLayout, SurfaceProfile, SurfaceWidget,
+    reasons as interaction_reasons,
+};
 pub use crate::capability::events::{EventDefinition, EventProvider};
+pub use crate::capability::layouts::{
+    KeyImageEncoding, KeyImageFormat, Layout, LayoutGrid, LayoutRegion, LayoutRegistration,
+    LayoutVisuals,
+};
 pub use crate::capability::setup::{
     ConfigEntry, FlowContext, FlowInput, FlowResult, FlowStep, FlowValue, SetupFlow,
     SetupFlowProvider,
@@ -62,7 +73,14 @@ pub mod prelude {
         CancelToken, CatalogItemKind, ExecuteRequest, IconContent, IconSnapshot, OptionsRequest,
         OptionsResult, Param, RiskCategory, StateDef, StateSnapshot,
     };
+    pub use crate::capability::devices::{
+        Device, DeviceIcon, DeviceInteraction, DevicePresence, DeviceProvider, DeviceSession,
+        DeviceSurface, InteractionKind, InteractionResult, KeyImage, SurfaceWidget,
+    };
     pub use crate::capability::events::{EventDefinition, EventProvider};
+    pub use crate::capability::layouts::{
+        KeyImageEncoding, KeyImageFormat, Layout, LayoutGrid, LayoutRegion, LayoutVisuals,
+    };
     pub use crate::capability::setup::{
         ConfigEntry, FlowContext, FlowInput, FlowResult, FlowStep, FlowValue, SetupFlow,
         SetupFlowProvider,

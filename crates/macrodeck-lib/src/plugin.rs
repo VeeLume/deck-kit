@@ -4,7 +4,9 @@ use deck_core::{Adapter, Extensions};
 use std::sync::Arc;
 
 use crate::capability::actions::Action;
+use crate::capability::devices::DeviceProvider;
 use crate::capability::events::EventProvider;
+use crate::capability::layouts::Layout;
 use crate::capability::setup::SetupFlowProvider;
 use crate::capability::variables::VariableProvider;
 use crate::hooks::AppHooks;
@@ -17,6 +19,8 @@ pub struct Plugin {
     pub(crate) variables: Vec<Arc<dyn VariableProvider>>,
     pub(crate) events: Vec<Arc<dyn EventProvider>>,
     pub(crate) setup: Option<SetupFlowProvider>,
+    pub(crate) layouts: Vec<Layout>,
+    pub(crate) devices: Option<Arc<dyn DeviceProvider>>,
     pub(crate) adapters: Vec<Arc<dyn Adapter + Send + Sync>>,
     pub(crate) exts: Extensions,
     pub(crate) hooks: AppHooks,
@@ -31,6 +35,8 @@ impl Default for Plugin {
             variables: vec![],
             events: vec![],
             setup: None,
+            layouts: vec![],
+            devices: None,
             adapters: vec![],
             exts: Extensions::new(),
             hooks: AppHooks::new(),
@@ -76,7 +82,6 @@ impl Plugin {
         self
     }
 
-    /// Add an adapter by value (chainable).
     /// Declare events the plugin raises (the `events` kind); see [`EventProvider`].
     pub fn add_events<P: EventProvider>(mut self, provider: P) -> Self {
         self.events.push(Arc::new(provider));
@@ -95,6 +100,26 @@ impl Plugin {
         self
     }
 
+    /// Offer a layout (the `layout-provider` kind): what one hardware model's surface is.
+    /// The runtime registers it with every session; a device names it with
+    /// [`Device::layout`](crate::Device::layout). A layout only known later goes through
+    /// `cx.md().register_layout(..)`, in a plugin that has a device provider or at least
+    /// one layout here (without either the kind is not declared).
+    pub fn add_layout(mut self, layout: Layout) -> Self {
+        self.layouts.push(layout);
+        self
+    }
+
+    /// Bring devices into Macro Deck (the `device-provider` kind): the provider renders
+    /// the sessions the host opens for the devices the plugin registers with
+    /// `cx.md().register_device(..)`. Pass `()` to register devices and render nothing.
+    /// A plugin has at most one; a later call replaces it.
+    pub fn device_provider<P: DeviceProvider>(mut self, provider: P) -> Self {
+        self.devices = Some(Arc::new(provider));
+        self
+    }
+
+    /// Add an adapter by value (chainable).
     pub fn add_adapter<A>(mut self, a: A) -> Self
     where
         A: Adapter + Send + Sync + 'static,
