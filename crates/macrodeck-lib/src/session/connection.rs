@@ -49,6 +49,7 @@ pub(crate) enum SocketEnd {
 /// Connect, shake hands and serve until the connection ends.
 pub(crate) fn run(d: &SessionDeps, s: &mut Session, resuming: bool) -> anyhow::Result<SocketEnd> {
     d.client.set_limits(s.limits.clone());
+    d.client.set_negotiated(s.negotiated.clone());
     let mut ws = match connect(d, s)? {
         Ok(ws) => ws,
         Err(end) => return Ok(end),
@@ -60,6 +61,7 @@ pub(crate) fn run(d: &SessionDeps, s: &mut Session, resuming: bool) -> anyhow::R
     tracing::info!(resumed, "session open");
 
     let (out_tx, out_rx) = unbounded::<Frame>();
+    d.status.accepted.store(s.accepted, Ordering::Relaxed);
     s.dropped_at = None;
     d.client.attach(out_tx.clone());
     d.status.ready.store(true, Ordering::Relaxed);
@@ -70,10 +72,10 @@ pub(crate) fn run(d: &SessionDeps, s: &mut Session, resuming: bool) -> anyhow::R
         resumed,
         negotiated_version: s.version,
     }));
-    if !resumed {
-        // A complete re-declaration on the open socket (not a delta).
-        let _ = out_tx.send(Envelope::declare(&d.declared()).to_frame());
-    }
+    // No `capability.declare` here: the session request already declared everything, and
+    // on the socket it is a *re*-declaration, for which the host unregisters the plugin
+    // and registers it again. Sent right after the welcome, that collides with the
+    // registration the host has just started and stalls the session for a minute.
     for capability in &d.capabilities {
         capability.session_opened(&d.cx);
     }
@@ -337,6 +339,9 @@ impl Connection<'_> {
         let env: Envelope<HostMessage> = match serde_json::from_str(text) {
             Ok(e) => e,
             Err(e) => {
+                // The host waits out its deadline for whatever this was.
+                let shown: String = text.chars().take(300).collect();
+                tracing::warn!(error = %e, frame = %shown, "unreadable message from the host");
                 self.send(Envelope::malformed(&e.to_string()));
                 return None;
             }

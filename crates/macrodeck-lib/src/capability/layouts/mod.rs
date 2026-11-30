@@ -85,6 +85,11 @@ impl Layout {
         self
     }
 
+    /// Whether the layout asks Macro Deck for key images.
+    pub(crate) fn wants_key_images(&self) -> bool {
+        self.primary_grid().is_some_and(|g| g.key_images.is_some())
+    }
+
     /// The grid Macro Deck renders a deck onto: the layout's only grid region.
     pub fn primary_grid(&self) -> Option<&LayoutGrid> {
         let mut grids = self.regions.iter().filter_map(|r| r.grid.as_ref());

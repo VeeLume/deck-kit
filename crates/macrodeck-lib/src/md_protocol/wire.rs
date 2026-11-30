@@ -379,6 +379,99 @@ pub struct SessionResponse {
     pub timeouts: TimeoutsDescriptor,
 }
 
+/// `PluginProtocolDescriptor` (`GET /api/plugins/protocol`), the part a self-registering
+/// plugin reads before it holds a credential.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ProtocolDescriptor {
+    /// Absent: the host does not support interactive pairing.
+    pub pairing: Option<PairingDescriptor>,
+}
+
+/// `PluginPairingDescriptor`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PairingDescriptor {
+    pub supported: bool,
+    pub request_lifetime_seconds: u64,
+    pub poll_interval_seconds: u64,
+    /// Whether a request would be accepted right now. Absent means not reported, not off.
+    pub developer_mode_enabled: Option<bool>,
+}
+
+/// `PluginPairingRequest`: the PKCE challenge the user approves in the desktop app.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingRequest {
+    pub plugin_id: String,
+    pub display_name: String,
+    pub code_challenge: String,
+    pub code_challenge_method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client: Option<PairingClientInfo>,
+}
+
+/// `PluginPairingClientInfo`: self-reported, shown in the prompt as unverified.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingClientInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sdk_version: Option<String>,
+}
+
+/// `PluginPairingResponse`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PairingResponse {
+    pub request_id: String,
+    pub poll_interval_seconds: u64,
+}
+
+/// `PluginPairingStatusResponse`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PairingStatusResponse {
+    pub status: PairingStatus,
+}
+
+/// `PluginPairingStatuses`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PairingStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Expired,
+    #[serde(other)]
+    Unknown,
+}
+
+/// `PluginPairingRedemptionRequest`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingRedemptionRequest {
+    pub code_verifier: String,
+}
+
+/// `PluginRegistrationRequest`: headless enrolment with a Developer token.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistrationRequest {
+    pub plugin_id: String,
+    pub display_name: String,
+}
+
+/// `PluginRegistrationResponse`, of enrolment and of a pairing redemption. The secret is
+/// shown exactly once.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistrationResponse {
+    pub plugin_secret: String,
+}
+
 /// `PluginProtocolLimitsDescriptor`, the fields this crate uses. All optional: a host may
 /// leave one out, and a missing or zero value keeps the documented default.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

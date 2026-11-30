@@ -1,6 +1,7 @@
 // session — the connection to the Macro Deck host. Internal; plugin code never sees it.
 //!
 //! - [`bootstrap`]: the HTTP exchange that creates a session.
+//! - [`enrollment`]: how a self-registering plugin gets the credential for it.
 //! - [`connection`]: one WebSocket: handshake, then the read/write loop and message routing.
 //! - [`invocations`]: running `capability.invoke`s on worker threads, with deadlines and
 //!   cancellation.
@@ -10,6 +11,7 @@
 
 mod bootstrap;
 mod connection;
+mod enrollment;
 mod invocations;
 
 use crossbeam_channel::Sender;
@@ -70,19 +72,61 @@ pub(crate) fn run(d: &SessionDeps) {
     let mut session: Option<Session> = None;
     let mut backoff = BACKOFF_START;
     let mut auth_failures = 0u32;
+    // A managed plugin is handed its credential; a self-registering one keeps its own.
+    let mut enrollment = enrollment::Enrollment::new(&d.cfg, &d.name);
+    let mut secret = d.cfg.secret.clone();
+    let mut from_store = false;
+    if secret.is_none() {
+        secret = enrollment.stored();
+        from_store = secret.is_some();
+    }
+    let mut connected_once = false;
 
     while !d.shutdown.is_cancelled() {
         // A dropped session can be resumed while its window is open; otherwise start over.
         let resuming = session.as_ref().is_some_and(Session::resumable);
         if !resuming {
-            match bootstrap::create_session(d, &mut auth_failures) {
+            let created = match &secret {
+                Some(secret) => bootstrap::create_session(d, secret),
+                None => enrollment.obtain(&d.shutdown).and_then(|obtained| {
+                    from_store = false;
+                    let created = bootstrap::create_session(d, &obtained);
+                    secret = Some(obtained);
+                    created
+                }),
+            };
+            let failure = match created {
                 Ok(s) => {
                     auth_failures = 0;
                     // Idempotency keys are scoped to a session; a resume keeps them.
                     d.invocations.reset_idempotency();
                     session = Some(s);
+                    None
                 }
-                Err(CreateError::Fatal(reason)) => {
+                // A stored credential the host no longer knows (its registration was
+                // removed, another machine's file): pair once more and replace it.
+                Err(CreateError::Unauthenticated(reason))
+                    if from_store && !connected_once && enrollment.can_pair_again() =>
+                {
+                    tracing::warn!("the stored credential was refused ({reason}); pairing again");
+                    secret = None;
+                    continue;
+                }
+                Err(CreateError::Unauthenticated(reason)) => {
+                    auth_failures += 1;
+                    Some(if auth_failures >= MAX_AUTH_FAILURES {
+                        CreateError::Fatal(format!(
+                            "authentication failed {auth_failures} times: {reason}"
+                        ))
+                    } else {
+                        CreateError::Retry(reason)
+                    })
+                }
+                Err(e) => Some(e),
+            };
+            match failure {
+                None => {}
+                Some(CreateError::Fatal(reason)) => {
                     tracing::error!("fatal protocol error, giving up: {reason}");
                     d.status.faulted.store(true, Ordering::Relaxed);
                     if d.cfg.mode != Mode::Managed {
@@ -91,7 +135,7 @@ pub(crate) fn run(d: &SessionDeps) {
                     }
                     return;
                 }
-                Err(CreateError::Retry(e)) => {
+                Some(CreateError::Retry(e) | CreateError::Unauthenticated(e)) => {
                     tracing::warn!("session creation failed: {e}");
                     if !sleep_backoff(&mut backoff, &d.shutdown) {
                         return;
@@ -104,6 +148,7 @@ pub(crate) fn run(d: &SessionDeps) {
         let s = session.as_mut().expect("session set");
         let end = connection::run(d, s, resuming);
         if d.status.ready.swap(false, Ordering::Relaxed) {
+            connected_once = true;
             let _ = d.events.send(RuntimeMsg::Session(SessionEvent::Lost));
         }
         d.client.detach();

@@ -576,6 +576,66 @@ fn the_session_exchange_matches_openapi() {
     reads_only_spec_fields::<LimitsDescriptor>(o, "PluginProtocolLimitsDescriptor");
     reads_only_spec_fields::<TimeoutsDescriptor>(o, "PluginProtocolTimeoutsDescriptor");
 
+    // Enrolment: what a self-registering plugin sends and reads before it has a session.
+    let pairing = PairingRequest {
+        plugin_id: "com.example.a".into(),
+        display_name: "A".into(),
+        code_challenge: "c".into(),
+        code_challenge_method: "S256".into(),
+        client: Some(PairingClientInfo {
+            executable_path: Some("a.exe".into()),
+            process_id: Some(1),
+            sdk_version: Some("1".into()),
+        }),
+    };
+    let redemption = PairingRedemptionRequest {
+        code_verifier: "v".into(),
+    };
+    let registration = RegistrationRequest {
+        plugin_id: "com.example.a".into(),
+        display_name: "A".into(),
+    };
+    let mut errors = errors_of(o, &pairing, "PluginPairingRequest");
+    errors.extend(errors_of(o, &redemption, "PluginPairingRedemptionRequest"));
+    errors.extend(errors_of(o, &registration, "PluginRegistrationRequest"));
+    assert!(
+        errors.is_empty(),
+        "drift from openapi.yaml:\n{}",
+        errors.join("\n")
+    );
+    reads_only_spec_fields::<ProtocolDescriptor>(o, "PluginProtocolDescriptor");
+    reads_only_spec_fields::<PairingDescriptor>(o, "PluginPairingDescriptor");
+    reads_only_spec_fields::<PairingResponse>(o, "PluginPairingResponse");
+    reads_only_spec_fields::<PairingStatusResponse>(o, "PluginPairingStatusResponse");
+    reads_only_spec_fields::<RegistrationResponse>(o, "PluginRegistrationResponse");
+    for name in [
+        "PluginProtocolDescriptor",
+        "PluginPairingResponse",
+        "PluginRegistrationResponse",
+    ] {
+        let value = sample(o, schema(o, name));
+        match name {
+            "PluginProtocolDescriptor" => {
+                let d: ProtocolDescriptor = serde_json::from_value(value).unwrap();
+                assert!(d.pairing.is_some());
+            }
+            "PluginPairingResponse" => {
+                drop(serde_json::from_value::<PairingResponse>(value).unwrap())
+            }
+            _ => drop(serde_json::from_value::<RegistrationResponse>(value).unwrap()),
+        }
+    }
+    let statuses = names(&schema(o, "PluginPairingStatusResponse")["properties"]["status"]["enum"]);
+    for status in &statuses {
+        let read: PairingStatus = serde_json::from_value(json!(status)).unwrap();
+        assert_ne!(
+            read,
+            PairingStatus::Unknown,
+            "{status} is not a status this crate knows"
+        );
+    }
+    assert_eq!(statuses.len(), 4);
+
     let response = sample(o, schema(o, "PluginSessionResponse"));
     let parsed: SessionResponse = serde_json::from_value(response.clone())
         .unwrap_or_else(|e| panic!("PluginSessionResponse: {e}\n{response:#}"));

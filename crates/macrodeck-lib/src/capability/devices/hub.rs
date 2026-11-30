@@ -10,7 +10,7 @@
 //! picture could reach the hardware after a newer one.
 
 use deck_core::Context;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use super::{Device, DevicePresence, DeviceProvider, DeviceSession, DeviceSurface, KeyImage};
@@ -21,6 +21,8 @@ pub(crate) struct DeviceHub {
     devices: Mutex<Vec<Device>>,
     /// By session id.
     sessions: Mutex<HashMap<String, Arc<OpenSession>>>,
+    /// Devices whose session was reopened to get key images, in this connection.
+    reopened: Mutex<HashSet<String>>,
 }
 
 impl DeviceHub {
@@ -107,7 +109,16 @@ impl DeviceHub {
         self.sessions.lock().unwrap().remove(session_id)
     }
 
+    /// Whether this is the first time in this connection that the device's session is
+    /// reopened for key images. Once only: a host that answers the same way again is not
+    /// asked in a loop.
+    pub(crate) fn first_reopen(&self, provider_device_id: &str) -> bool {
+        let mut reopened = self.reopened.lock().unwrap();
+        reopened.insert(provider_device_id.to_string())
+    }
+
     pub(crate) fn take_all(&self) -> Vec<Arc<OpenSession>> {
+        self.reopened.lock().unwrap().clear();
         let mut sessions = self.sessions.lock().unwrap();
         sessions.drain().map(|(_, s)| s).collect()
     }

@@ -22,6 +22,7 @@ use super::ops::{
 };
 use super::{DeviceProvider, DeviceSession};
 use crate::capability::actions::CancelToken;
+use crate::capability::layouts::Layout;
 use crate::capability::{Capability, PROVIDER_LOCAL_ID, parse_op};
 use crate::md_protocol::MdClient;
 use crate::md_protocol::wire::{
@@ -73,27 +74,68 @@ impl DeviceRegistry {
             session.close_quietly();
             return SessionOpenResult::rejected(reason);
         }
-        self.first_paint(cx, &session);
+        match (
+            &session.info.key_images,
+            self.client.own_layout_of(&session),
+        ) {
+            (Some(_), Some(layout)) => self.first_paint(cx, &session, &layout),
+            (None, Some(layout)) if layout.wants_key_images() => {
+                self.reopen(&session.info.provider_device_id, layout.id())
+            }
+            _ => {}
+        }
         SessionOpenResult::accepted()
     }
 
-    /// Paint every key of a session with key images, where the grid is known.
-    fn first_paint(&self, cx: &Context, session: &OpenSession) {
-        if session.info.key_images.is_none() {
-            return;
-        }
-        let Some((rows, columns)) = self.client.own_grid_of(session) else {
+    /// Paint every key of a session with key images.
+    fn first_paint(&self, cx: &Context, session: &OpenSession, layout: &Layout) {
+        let Some(grid) = layout.primary_grid() else {
             return;
         };
         match self
             .client
-            .paint_device_keys(cx, &session.info.id, rows, columns)
+            .paint_device_keys(cx, &session.info.id, grid.rows(), grid.columns())
         {
             Ok(painted) => tracing::debug!(session = %session.info.id, painted, "first paint"),
             // The host pushes every key that changes from here on.
             Err(e) => {
                 tracing::warn!(session = %session.info.id, error = %e, "first paint cut short")
             }
+        }
+    }
+
+    /// The session came without key images although the device's layout asks for them:
+    /// have the host open it again, once per connection. On a thread, because the calls
+    /// wait for the host and this open has to be answered first.
+    fn reopen(&self, device_id: &str, layout_id: &str) {
+        if !self.client.device_hub().first_reopen(device_id) {
+            return;
+        }
+        // A Macro Deck before 3.1 has no key images: asking again would change nothing.
+        let version = self
+            .client
+            .capability_version(device_ops::KIND)
+            .unwrap_or(0);
+        if version < device_ops::KEY_IMAGES_VERSION {
+            tracing::warn!(
+                device = device_id,
+                version,
+                "this Macro Deck does not render key images (it serves device-provider version \
+                 {version}; key images need version 3, Macro Deck 3.1 or later): the provider \
+                 has to draw the surface itself"
+            );
+            return;
+        }
+        let (client, device_id, layout_id) = (
+            self.client.clone(),
+            device_id.to_string(),
+            layout_id.to_string(),
+        );
+        let spawned = std::thread::Builder::new()
+            .name("macrodeck-device-reopen".into())
+            .spawn(move || client.reopen_for_key_images(&device_id, &layout_id));
+        if let Err(e) = spawned {
+            tracing::warn!("no thread to reopen the device session: {e}");
         }
     }
 

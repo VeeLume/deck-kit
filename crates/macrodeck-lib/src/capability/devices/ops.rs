@@ -21,6 +21,8 @@ pub(crate) const KIND: &str = "device-provider";
 /// it does not know.
 pub(crate) const MIN_VERSION: i32 = 1;
 pub(crate) const MAX_VERSION: i32 = 3;
+/// The capability version from which the host renders key images (Macro Deck 3.1).
+pub(crate) const KEY_IMAGES_VERSION: i32 = 3;
 
 /// One `device-provider/<operation>` call.
 #[derive(Debug, Deserialize)]

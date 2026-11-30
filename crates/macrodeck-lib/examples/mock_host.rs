@@ -109,7 +109,7 @@ async fn sessions(
         .cloned()
         .unwrap_or_default()
         .iter()
-        .map(|c| json!({"kind": c["kind"], "accepted": true, "negotiatedVersion": 1}))
+        .map(|c| json!({"kind": c["kind"], "accepted": true, "negotiatedVersion": c["versionRange"]["maximum"]}))
         .collect();
     let max = body["requestedVersion"]["maximum"]
         .as_i64()
@@ -368,25 +368,15 @@ async fn main() -> anyhow::Result<()> {
         &hello,
     );
     send(&mut sock, json!({"type":"session.welcome","id":id(),"correlationId":hello["id"],"payload":{"sessionId":SESSION_ID,"resumed":false}})).await?;
-    let decl = recv(&mut sock, t).await.unwrap_or_default();
+    // The session request declared the capabilities. Declaring them again on the socket
+    // would make a real host unregister and register the plugin in the middle of its
+    // first registration.
+    let early = collect(&mut sock, Duration::from_millis(300)).await;
     r.check(
-        "capability.declare follows welcome",
-        decl["type"] == "capability.declare",
-        &decl,
+        "no capability.declare follows the welcome",
+        early.iter().all(|m| m["type"] != "capability.declare"),
+        format!("{early:?}"),
     );
-    let acks: Vec<Value> = decl["payload"]["capabilities"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .map(|c| json!({"kind": c["kind"], "accepted": true, "negotiatedVersion": c["versionRange"]["maximum"]}))
-        .collect();
-    send(
-        &mut sock,
-        json!({"type":"capability.declare.ack","id":id(),"correlationId":decl["id"],
-        "payload":{"capabilities":acks}}),
-    )
-    .await?;
 
     // --- capability serialization
     let inv = invoke("actions", "say-hello", "describe", json!({}));
@@ -1482,6 +1472,61 @@ async fn main() -> anyhow::Result<()> {
                 }),
             batches.len(),
         );
+    }
+
+    // --- a device session the host opened before it knew the layout
+    {
+        let before = DEVICE_CALLS.lock().unwrap().len();
+        let inv = invoke(
+            "device-provider",
+            "provider",
+            "session.open",
+            json!({"sessionId":"early-session","deviceId":"0195f0aa-0000-7000-8000-00000000d001",
+                   "providerDeviceId":"DEMO-PAD-1"}),
+        );
+        send(&mut sock, inv.clone()).await?;
+        let res = recv(&mut sock, t).await.unwrap_or_default();
+        let _ = collect(&mut sock, Duration::from_millis(500)).await;
+        let calls = DEVICE_CALLS.lock().unwrap().clone();
+        let sent: Vec<String> = calls[before.min(calls.len())..]
+            .iter()
+            .map(|c| {
+                let p = &c["payload"];
+                let args = &p["arguments"];
+                let subject = [
+                    &args["layout"]["id"],
+                    &args["device"]["id"],
+                    &args["deviceId"],
+                ]
+                .into_iter()
+                .find_map(Value::as_str)
+                .unwrap_or("-");
+                format!(
+                    "{}/{} {subject}",
+                    p["api"].as_str().unwrap_or_default(),
+                    p["operation"].as_str().unwrap_or_default()
+                )
+            })
+            .collect();
+        r.check(
+            "a session without key images for a layout that asks for them: the plugin offers the device again",
+            res["payload"]["data"] == json!({"accepted":true})
+                && sent
+                    == [
+                        "layouts/register demo-pad",
+                        "devices/unregister DEMO-PAD-1",
+                        "devices/register DEMO-PAD-1",
+                    ],
+            format!("{res} {sent:?}"),
+        );
+        let close = invoke(
+            "device-provider",
+            "provider",
+            "session.close",
+            json!({"sessionId":"early-session","reason":"unregistered"}),
+        );
+        send(&mut sock, close).await?;
+        let _ = recv(&mut sock, t).await;
     }
 
     // --- health endpoint

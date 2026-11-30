@@ -1,6 +1,8 @@
 //! Entry point and launch configuration (from the supervisor-injected environment).
 
 use anyhow::bail;
+use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -13,7 +15,17 @@ pub struct LaunchConfig {
     pub mode: Mode,
     pub host_url: String,
     pub plugin_id: String,
-    pub secret: String,
+    /// The credential the launcher supplied: a managed plugin's launch token. `None` for a
+    /// self-registering plugin, which stores its own (see `session/enrollment.rs`).
+    pub secret: Option<String>,
+    /// A Developer token to enrol with instead of pairing (self-registering only).
+    pub enrollment_token: Option<String>,
+    /// Whether a self-registering plugin without a credential may ask the user to pair.
+    pub pairing: bool,
+    /// How long to wait for the pairing prompt; `None` takes the host's request lifetime.
+    pub pairing_timeout: Option<Duration>,
+    /// Where a self-registering plugin keeps its credential (`<dir>/<pluginId>/credentials.json`).
+    pub state_dir: Option<PathBuf>,
     pub instance_id: Option<String>,
     pub data_dir: Option<String>,
     /// `host:port` to serve the `/_macrodeck/*` routes on.
@@ -39,6 +51,33 @@ fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
+/// The `id` of the `manifest.json` next to the executable: how a plugin started by hand
+/// knows who it is.
+fn manifest_plugin_id() -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        id: String,
+    }
+    let exe = std::env::current_exe().ok()?;
+    let text = std::fs::read_to_string(exe.parent()?.join("manifest.json")).ok()?;
+    let manifest: Manifest = serde_json::from_str(&text).ok()?;
+    Some(manifest.id).filter(|id| !id.is_empty())
+}
+
+/// Where self-registering plugins keep their credentials unless told otherwise.
+fn default_state_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        var("LOCALAPPDATA").map(|d| PathBuf::from(d).join("MacroDeck").join("plugins"))
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/MacroDeck/plugins"))
+    } else {
+        var("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| var("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+            .map(|d| d.join("macro-deck").join("plugins"))
+    }
+}
+
 impl LaunchConfig {
     pub fn from_env() -> anyhow::Result<Self> {
         let plugin_id = var("MACRO_DECK_PLUGIN_ID");
@@ -51,10 +90,13 @@ impl LaunchConfig {
             None if plugin_id.is_some() && secret.is_some() => Mode::Managed,
             None => Mode::SelfRegistering,
         };
-        let (Some(plugin_id), Some(secret)) = (plugin_id, secret) else {
-            // Self-registering pairing (PKCE + desktop approval) is out of scope for the spike.
+        if mode == Mode::Managed && (plugin_id.is_none() || secret.is_none()) {
+            bail!("a managed plugin needs MACRO_DECK_PLUGIN_ID and MACRO_DECK_PLUGIN_SECRET");
+        }
+        let Some(plugin_id) = plugin_id.or_else(manifest_plugin_id) else {
             bail!(
-                "MACRO_DECK_PLUGIN_ID and MACRO_DECK_PLUGIN_SECRET are required (pairing not implemented)"
+                "this plugin does not know its id: put its manifest.json next to the executable, \
+                 or set MACRO_DECK_PLUGIN_ID"
             );
         };
         let health_addr =
@@ -65,6 +107,15 @@ impl LaunchConfig {
                 .unwrap_or_else(|| "http://127.0.0.1:8193".into()),
             plugin_id,
             secret,
+            enrollment_token: var("MACRO_DECK_PLUGIN_ENROLLMENT_TOKEN"),
+            pairing: !var("MACRO_DECK_PLUGIN_PAIRING")
+                .is_some_and(|v| v.eq_ignore_ascii_case("false")),
+            pairing_timeout: var("MACRO_DECK_PLUGIN_PAIRING_TIMEOUT")
+                .and_then(|t| crate::md_protocol::wire::parse_timespan(&t))
+                .filter(|t| !t.is_zero()),
+            state_dir: var("MACRO_DECK_PLUGIN_STATE_DIRECTORY")
+                .map(PathBuf::from)
+                .or_else(default_state_dir),
             instance_id: var("MACRO_DECK_PLUGIN_INSTANCE_ID"),
             data_dir: var("MACRO_DECK_PLUGIN_DATA_DIRECTORY"),
             health_addr,
@@ -76,6 +127,11 @@ impl LaunchConfig {
 /// Batteries-included entrypoint for binaries: reads the launch environment, starts the
 /// runtime and blocks until the session ends (supervisor stop, fatal protocol error, or
 /// the host process exiting).
+///
+/// Started by Macro Deck, the plugin is handed its id and a launch token. Started by hand
+/// (`macrodeck-plugin run`, an IDE) it registers itself: it reads its id from the
+/// `manifest.json` next to the executable, asks the user once to approve it in Macro Deck
+/// (Developer Mode), and keeps the credential it gets for the next start.
 ///
 /// ```no_run
 /// use macrodeck_lib::prelude::*;

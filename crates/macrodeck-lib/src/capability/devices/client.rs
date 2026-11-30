@@ -16,6 +16,7 @@ use super::{
     Device, DeviceIcon, DeviceInteraction, DevicePresence, DeviceRegistration, DeviceSession,
     DeviceSurface, InteractionKind, InteractionResult, KeyImage,
 };
+use crate::capability::layouts::Layout;
 use crate::md_protocol::wire::{ProtocolError, codes};
 use crate::md_protocol::{HostOp, MdClient, host_ops};
 
@@ -334,15 +335,40 @@ impl MdClient {
         Ok(painted)
     }
 
-    /// The grid of the plugin's own layout a session's device uses, if it has one.
-    pub(crate) fn own_grid_of(&self, session: &OpenSession) -> Option<(u32, u32)> {
+    /// The plugin's own layout a session's device uses, if it has one.
+    pub(crate) fn own_layout_of(&self, session: &OpenSession) -> Option<Layout> {
         let device = self.device_hub().device(&session.info.provider_device_id)?;
         let super::LayoutRef::Own(local) = device.layout? else {
             return None;
         };
-        let layout = self.layout_catalog().get(&local)?;
-        let grid = layout.primary_grid()?;
-        Some((grid.rows(), grid.columns()))
+        self.layout_catalog().get(&local)
+    }
+
+    /// Make the host open a device's session again, now that it knows the device's layout.
+    ///
+    /// The host fixes a session's key-image format when it opens it, from the layout it
+    /// has resolved for the device by then. A device it learns of before the layout (it
+    /// reads the plugin's devices as soon as the plugin connects) gets a session without
+    /// key images, and registering the layout later does not change that session. Taking
+    /// the device back and offering it again does: the host closes the session and opens a
+    /// new one. Blocks.
+    pub(crate) fn reopen_for_key_images(&self, device_id: &str, layout_id: &str) {
+        let reopened = self
+            .send_layout(layout_id)
+            .and_then(|_| {
+                let arguments = UnregisterArguments { device_id };
+                self.invoke_op(host_ops::DEVICES_UNREGISTER, Some(arguments))
+            })
+            .and_then(|_| self.send_device(device_id, host_ops::DEVICES_REGISTER));
+        match reopened {
+            Ok(_) => tracing::info!(
+                device = device_id,
+                "offered the device again to get key images"
+            ),
+            Err(e) => {
+                tracing::warn!(device = device_id, error = %e, "the device's session keeps no key images")
+            }
+        }
     }
 
     /// End a session from the plugin's side (`devices`/`close`): the host sends it nothing

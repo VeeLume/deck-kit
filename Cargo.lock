@@ -996,6 +996,7 @@ dependencies = [
  "crossbeam-channel",
  "deck-core",
  "deck-input",
+ "getrandom 0.4.3",
  "macrodeck-macros",
  "reqwest",
  "serde",

@@ -43,6 +43,8 @@ struct Inner {
     pending: Mutex<HashMap<String, Sender<Reply>>>,
     /// What the current session's response advertised.
     limits: RwLock<Limits>,
+    /// The capability version the host agreed to, per accepted kind, for the current session.
+    negotiated: RwLock<HashMap<String, i32>>,
     /// Transfers the host sends (`host.asset.*`).
     inbound: assets::Inbound,
     /// The layouts the plugin offers (the `layout-provider` kind).
@@ -78,6 +80,17 @@ impl MdClient {
 
     pub(crate) fn device_hub(&self) -> &DeviceHub {
         &self.inner.devices
+    }
+
+    /// The version of a capability kind (`"device-provider"`) the host agreed to serve in
+    /// the current (or last) session. `None`: the host did not accept the kind. An older
+    /// Macro Deck agrees to a lower version and never sends what came later.
+    pub fn capability_version(&self, kind: &str) -> Option<i32> {
+        self.inner.negotiated.read().unwrap().get(kind).copied()
+    }
+
+    pub(crate) fn set_negotiated(&self, versions: HashMap<String, i32>) {
+        *self.inner.negotiated.write().unwrap() = versions;
     }
 
     pub(crate) fn set_limits(&self, limits: Limits) {
