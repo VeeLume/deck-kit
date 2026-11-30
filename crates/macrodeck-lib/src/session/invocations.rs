@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::actions::CancelToken;
+use crate::capability::actions::CancelToken;
 use crate::health::SessionStatus;
 use crate::md_protocol::wire::{Envelope, Frame, Limits, ProtocolError, codes};
 

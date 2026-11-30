@@ -18,7 +18,9 @@ use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use super::*;
-use crate::md_protocol::{NotificationArguments, VariablesRefreshArguments, host_ops};
+use crate::capability::variables::client::VariablesRefreshArguments;
+use crate::md_protocol::notifications::NotificationArguments;
+use crate::md_protocol::{asset_kinds, host_ops};
 
 static ASYNCAPI: LazyLock<Value> = LazyLock::new(|| load("asyncapi.yaml"));
 static OPENAPI: LazyLock<Value> = LazyLock::new(|| load("openapi.yaml"));
@@ -272,6 +274,12 @@ fn plugin_messages() -> Vec<PluginMessage> {
                 local_id: Some("a".into()),
             },
         },
+        PluginMessage::EventPublish {
+            payload: EventPublishPayload {
+                event_id: "e".into(),
+                parameters: Some(json!({ "k": 1 })),
+            },
+        },
         PluginMessage::AssetBegin {
             payload: AssetBeginPayload {
                 asset_id: "a".into(),
@@ -309,6 +317,7 @@ fn plugin_messages() -> Vec<PluginMessage> {
             | PluginMessage::HostInvoke { .. }
             | PluginMessage::HostCancel { .. }
             | PluginMessage::LogPublish { .. }
+            | PluginMessage::EventPublish { .. }
             | PluginMessage::StateUpdate { .. }
             | PluginMessage::AssetBegin { .. }
             | PluginMessage::AssetChunk { .. }
@@ -371,6 +380,12 @@ fn what_the_plugin_sends_matches_the_spec() {
 #[test]
 fn host_api_calls_match_the_spec() {
     let catalogue = &ASYNCAPI["x-macrodeck-host-operations"];
+    assert!(
+        catalogue
+            .get(crate::md_protocol::host_apis::CONFIG)
+            .is_some(),
+        "config is not a host API of the spec"
+    );
     for op in host_ops::ALL {
         assert!(
             names(&catalogue[op.api]).contains(op.operation),
@@ -497,6 +512,14 @@ fn constants_match_the_spec() {
         ("registrationRejected", close::CAPABILITIES_REJECTED),
     ] {
         assert_eq!(close_codes[name], ours, "close code {name}");
+    }
+
+    let spec_assets = names(&ASYNCAPI["x-macrodeck-asset-kinds"]);
+    for kind in asset_kinds::ALL {
+        assert!(
+            spec_assets.contains(*kind),
+            "{kind} is not an asset kind of the spec"
+        );
     }
 
     let channels = serde_json::to_string(&ASYNCAPI["channels"]).unwrap();

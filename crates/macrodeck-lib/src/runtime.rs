@@ -15,20 +15,23 @@ use deck_core::{Context, CoreRuntime};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::action_registry::ActionRegistry;
-use crate::actions::CancelToken;
 use crate::bus::{Emitter, RuntimeMsg, SessionEvent};
 use crate::capability::Capability;
-use crate::context::MdPlatform;
+use crate::capability::actions::CancelToken;
+use crate::capability::actions::registry::ActionRegistry;
+use crate::capability::events::registry::EventRegistry;
+use crate::capability::icon::PluginIcon;
+use crate::capability::setup::registry::SetupRegistry;
+use crate::capability::variables::registry::VariableRegistry;
+use crate::context::{MdContextExt, MdPlatform};
 use crate::health::{self, Info, SessionStatus};
 use crate::hooks::{AppHooks, HookEvent};
 use crate::host_log;
 use crate::host_watch;
 use crate::launch::{LaunchConfig, Mode};
-use crate::md_protocol::MdClient;
+use crate::md_protocol::{MdClient, host_apis};
 use crate::plugin::Plugin;
 use crate::session::{self, Invocations, SessionDeps};
-use crate::variable_registry::VariableRegistry;
 
 pub(crate) fn run(plugin: Plugin, cfg: LaunchConfig) -> anyhow::Result<()> {
     let shutdown = CancelToken::default();
@@ -66,17 +69,27 @@ pub(crate) fn run(plugin: Plugin, cfg: LaunchConfig) -> anyhow::Result<()> {
     );
     let registry = Arc::new(ActionRegistry::new(plugin.actions));
     host_log::spawn_shipper(client.clone(), shutdown.clone());
+    // The manifest sits next to the executable.
+    let icon = std::env::current_exe()
+        .ok()
+        .and_then(|exe| PluginIcon::from_manifest(exe.parent()?))
+        .map(Arc::new);
 
     // ---------- runtime thread ----------
     // The session starts only once hooks and actions are initialised, so the host can
     // never invoke an action before its `init`.
     let (ready_tx, ready_rx) = bounded::<()>(1);
     let dispatcher = {
-        let (cx, registry, hooks, adapters) =
-            (cx.clone(), registry.clone(), plugin.hooks, plugin.adapters);
+        let (cx, registry, hooks, adapters, icon) = (
+            cx.clone(),
+            registry.clone(),
+            plugin.hooks,
+            plugin.adapters,
+            icon.clone(),
+        );
         std::thread::Builder::new()
             .name("macrodeck-runtime".into())
-            .spawn(move || dispatch_loop(cx, registry, hooks, adapters, rt_rx, ready_tx))?
+            .spawn(move || dispatch_loop(cx, registry, hooks, adapters, icon, rt_rx, ready_tx))?
     };
     let _ = ready_rx.recv();
 
@@ -86,6 +99,15 @@ pub(crate) fn run(plugin: Plugin, cfg: LaunchConfig) -> anyhow::Result<()> {
     // `variables/describe` at registration is answered CAPABILITY_UNSUPPORTED.
     if !plugin.variables.is_empty() {
         capabilities.push(Arc::new(VariableRegistry::new(plugin.variables)));
+    }
+    if !plugin.events.is_empty() {
+        capabilities.push(Arc::new(EventRegistry::new(plugin.events, name.clone())));
+    }
+    if let Some(icon) = &icon {
+        capabilities.push(icon.clone());
+    }
+    if let Some(setup) = plugin.setup {
+        capabilities.push(Arc::new(SetupRegistry::new(setup)));
     }
     session::run(&SessionDeps {
         cfg,
@@ -111,6 +133,7 @@ fn dispatch_loop(
     registry: Arc<ActionRegistry>,
     hooks: AppHooks,
     adapters: Vec<Arc<dyn deck_core::Adapter + Send + Sync>>,
+    icon: Option<Arc<PluginIcon>>,
     rx: Receiver<RuntimeMsg>,
     ready: Sender<()>,
 ) {
@@ -129,15 +152,33 @@ fn dispatch_loop(
             RuntimeMsg::Session(SessionEvent::Opened {
                 resumed,
                 negotiated_version,
-            }) => core.fire(&HookEvent::SessionOpened {
-                resumed,
-                negotiated_version,
-            }),
+            }) => {
+                // The host takes the icon with each connection; the upload waits for its
+                // acknowledgements, so it gets a thread of its own.
+                if let Some(icon) = &icon {
+                    let (icon, client) = (icon.clone(), cx.md().clone());
+                    let spawned = std::thread::Builder::new()
+                        .name("macrodeck-icon".into())
+                        .spawn(move || icon.upload(&client));
+                    if let Err(e) = spawned {
+                        tracing::warn!("no thread for the plugin icon upload: {e}");
+                    }
+                }
+                core.fire(&HookEvent::SessionOpened {
+                    resumed,
+                    negotiated_version,
+                })
+            }
             RuntimeMsg::Session(SessionEvent::Lost) => core.fire(&HookEvent::SessionLost),
-            RuntimeMsg::HostState { api, data } => core.fire(&HookEvent::HostState {
-                api: &api,
-                data: &data,
-            }),
+            RuntimeMsg::HostState { api, data } => {
+                if api == host_apis::CONFIG {
+                    core.fire(&HookEvent::ConfigChanged);
+                }
+                core.fire(&HookEvent::HostState {
+                    api: &api,
+                    data: &data,
+                })
+            }
             RuntimeMsg::Exit => break,
         }
     }

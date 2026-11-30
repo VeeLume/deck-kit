@@ -1,10 +1,14 @@
-// actions.rs — the `actions` capability kind.
+// capability/actions/mod.rs — the `actions` capability kind.
 //!
 //! Macro Deck has no per-key instances: the host asks the plugin to *describe* its actions
 //! and later to *execute* one with the parameters a user configured. So an [`Action`] is a
 //! single shared object per action type (`&self`, `Send + Sync`), and each execution gets
 //! an [`ExecuteRequest`]. Handlers are plain blocking functions run on a worker thread;
 //! they may call the host through `cx.md()` and should honour `req.cancel`.
+
+pub(crate) mod client;
+pub(crate) mod ops;
+pub(crate) mod registry;
 
 use deck_core::settings::Settings;
 use deck_core::{Context, ErasedTopic};
@@ -13,7 +17,7 @@ use serde_json::{Map, Value};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use crate::action_ops::{ActionDescriptor, ChoiceOption, ExecuteResult};
+use crate::capability::actions::ops::{ActionDescriptor, ChoiceOption, ExecuteResult};
 use crate::md_protocol::wire::{ProtocolError, to_data};
 use crate::md_protocol::{MdClient, host_ops};
 
@@ -295,7 +299,7 @@ impl ActionDefinition {
             name: self.name.clone(),
             description: self.description.clone(),
             parameters: self.params.clone(),
-            supports_dynamic_options: self.params.iter().any(|p| p.dynamic_options),
+            supports_dynamic_options: self.params.iter().any(Param::has_dynamic_options),
             provides_state: self.provides_state,
             provides_icon: self.provides_icon,
             role: self.role.clone(),
@@ -339,13 +343,15 @@ pub struct Param {
     visible_when: Option<VisibleWhen>,
 }
 
-/// The editor a parameter gets.
+/// The editor a parameter gets, as the SDK's `ActionParameterType` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 enum ParamKind {
-    Text,
+    String,
     Number,
-    Slider,
-    Toggle,
+    Boolean,
+    Password,
+    Secret,
+    Url,
     Choice,
     DynamicChoice,
     Color,
@@ -365,6 +371,11 @@ fn is_false(b: &bool) -> bool {
 }
 
 impl Param {
+    /// A list filled through an `options` operation.
+    pub(crate) fn has_dynamic_options(&self) -> bool {
+        self.dynamic_options
+    }
+
     fn base(name: &str, ty: ParamKind, label: &str) -> Self {
         Self {
             name: name.to_string(),
@@ -385,27 +396,41 @@ impl Param {
         }
     }
     pub fn text(name: &str, label: &str) -> Self {
-        Self::base(name, ParamKind::Text, label)
+        Self::base(name, ParamKind::String, label)
     }
     pub fn multiline_text(name: &str, label: &str) -> Self {
         Self {
             multiline: true,
-            ..Self::base(name, ParamKind::Text, label)
+            ..Self::base(name, ParamKind::String, label)
         }
     }
     pub fn number(name: &str, label: &str) -> Self {
         Self::base(name, ParamKind::Number, label)
     }
+    /// A number between `min` and `max`, edited with a slider.
     pub fn slider(name: &str, label: &str, min: f64, max: f64) -> Self {
         Self {
             min: Some(min),
             max: Some(max),
             show_slider: true,
-            ..Self::base(name, ParamKind::Slider, label)
+            ..Self::base(name, ParamKind::Number, label)
         }
     }
     pub fn toggle(name: &str, label: &str) -> Self {
-        Self::base(name, ParamKind::Toggle, label)
+        Self::base(name, ParamKind::Boolean, label)
+    }
+    /// An address (`http(s)://…`).
+    pub fn url(name: &str, label: &str) -> Self {
+        Self::base(name, ParamKind::Url, label)
+    }
+    /// A credential such as an API key: masked, and stored encrypted by the host when it is
+    /// a setup-flow field. The plugin receives the plaintext; never log it.
+    pub fn secret(name: &str, label: &str) -> Self {
+        Self::base(name, ParamKind::Secret, label)
+    }
+    /// A password: like [`secret`](Self::secret).
+    pub fn password(name: &str, label: &str) -> Self {
+        Self::base(name, ParamKind::Password, label)
     }
     /// A fixed list of `(value, label)` options.
     pub fn choice(name: &str, label: &str, options: &[(&str, &str)]) -> Self {
@@ -878,7 +903,7 @@ mod tests {
             .param(Param::choice("mode", "Mode", &[("a", "A")]).only_when("name", &["x"]));
         let w = to_data(&d.descriptor("say-hello"));
         assert_eq!(w["localId"], "say-hello");
-        assert_eq!(w["parameters"][0]["type"], "Text");
+        assert_eq!(w["parameters"][0]["type"], "String");
         assert_eq!(w["parameters"][0]["required"], true);
         assert_eq!(w["parameters"][1]["options"][0]["value"], "a");
         assert_eq!(w["parameters"][1]["visibleWhen"]["parameterName"], "name");
@@ -893,7 +918,7 @@ mod tests {
         let slider = to_data(&Param::slider("b", "B", 0.0, 100.0));
         assert_eq!(
             slider,
-            json!({ "name": "b", "type": "Slider", "label": "B", "min": 0.0, "max": 100.0, "showSlider": true })
+            json!({ "name": "b", "type": "Number", "label": "B", "min": 0.0, "max": 100.0, "showSlider": true })
         );
         let w = ActionDefinition::new("Pick")
             .param(Param::dynamic_choice("light", "Light").searchable())

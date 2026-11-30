@@ -47,6 +47,8 @@ pub enum PluginMessage {
     HostCancel { payload: ReasonPayload },
     #[serde(rename = "log.publish")]
     LogPublish { payload: LogPublishPayload },
+    #[serde(rename = "event.publish")]
+    EventPublish { payload: EventPublishPayload },
     #[serde(rename = "state.update")]
     StateUpdate { payload: StateUpdatePayload },
     #[serde(rename = "asset.begin")]
@@ -79,6 +81,7 @@ impl PluginMessage {
             Self::SessionHello { .. }
             | Self::CapabilityDeclare { .. }
             | Self::LogPublish { .. }
+            | Self::EventPublish { .. }
             | Self::StateUpdate { .. }
             | Self::AssetBegin { .. }
             | Self::AssetChunk { .. }
@@ -194,6 +197,18 @@ pub enum LogLevel {
     Warning,
     Error,
     Fatal,
+}
+
+/// `EventPublishPayload`: one occurrence of a declared event. Fire-and-forget: the host
+/// sends no reply.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventPublishPayload {
+    /// The event's declared id; the host qualifies it with the plugin's.
+    pub event_id: String,
+    /// The values, keyed as the event's payload parameters are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<Value>,
 }
 
 /// `StateUpdatePayload`: something a capability reports changed; the host reads again.
@@ -324,7 +339,7 @@ pub struct CapabilityNegotiationResult {
 }
 
 /// `CapabilityInvokePayload`. `arguments` are shaped by the kind and operation; each kind
-/// reads them into its own operation enum (`action_ops`, `variable_ops`).
+/// reads them into its own operation enum (`capability/<kind>/ops.rs`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CapabilityInvoke {

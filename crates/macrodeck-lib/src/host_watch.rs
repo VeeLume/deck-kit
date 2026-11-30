@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::actions::CancelToken;
+use crate::capability::actions::CancelToken;
 
 const INTERVAL: Duration = Duration::from_secs(2);
 

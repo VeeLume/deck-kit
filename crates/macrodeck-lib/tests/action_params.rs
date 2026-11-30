@@ -56,7 +56,8 @@ fn editors_and_options_reach_the_wire() {
         })
     );
 
-    assert_eq!(p[1]["type"], "Slider");
+    assert_eq!(p[1]["type"], "Number");
+    assert_eq!(p[1]["showSlider"], true);
     assert_eq!(p[1]["label"], "Brightness"); // humanized field name
     assert_eq!((&p[1]["min"], &p[1]["max"]), (&json!(0.0), &json!(100.0)));
     assert_eq!(p[1]["defaultValue"], 100);
@@ -69,7 +70,7 @@ fn editors_and_options_reach_the_wire() {
     assert_eq!(p[2]["defaultValue"], "on");
 
     // No editor named: the field type picks it.
-    assert_eq!(p[3]["type"], "Toggle");
+    assert_eq!(p[3]["type"], "Boolean");
     assert_eq!(
         p[3]["visibleWhen"],
         json!({ "parameterName": "mode", "values": ["on"] })

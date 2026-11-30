@@ -1,6 +1,6 @@
-// variable_ops.rs — the operations of the `variables` capability kind and their wire DTOs.
+// capability/variables/ops.rs — the operations of the `variables` capability kind and their wire DTOs.
 //!
-//! [`VariableOp`] is what a `variables` invocation can ask, read by serde as `action_ops`
+//! [`VariableOp`] is what a `variables` invocation can ask, read by serde as `actions::ops`
 //! does for actions. The DTOs mirror the protocol's `VariableDtos` (C#; the AsyncAPI spec
 //! leaves capability payloads open), so the public types in `variables` stay free of wire
 //! details.
@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::variables::{VariableReading, VariableType, VariableValue, WriteResult};
+use crate::capability::variables::{VariableReading, VariableType, VariableValue, WriteResult};
 
 pub(crate) const KIND: &str = "variables";
 

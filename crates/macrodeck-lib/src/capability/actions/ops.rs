@@ -1,4 +1,4 @@
-// action_ops.rs — the operations of the `actions` capability kind, typed.
+// capability/actions/ops.rs — the operations of the `actions` capability kind, typed.
 //!
 //! [`ActionOp`] is what an `actions` invocation can ask, with each operation's arguments
 //! as a struct. serde reads the operation name and its arguments into it
@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::actions::{
+use crate::capability::actions::{
     CancelToken, ExecuteRequest, IconSnapshot, Interactions, OptionsRequest, OptionsResult, Param,
     RiskCategory, StateSnapshot,
 };

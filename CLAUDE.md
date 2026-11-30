@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) and other coding age
 **deck-kit** is a Rust workspace for building deck-controller plugins. It holds a platform-neutral core and one framework crate per host application:
 
 - **`streamdeck-lib`** — Elgato Stream Deck plugins over the Stream Deck WebSocket API. A plugin runs as a **child process of the Stream Deck application** on **Windows**, communicating over a local WebSocket.
-- **`macrodeck-lib`** — Macro Deck 3 plugins over the out-of-process `macrodeck.plugin.v1` protocol (HTTP bootstrap + WebSocket). Built on `deck-core` like `streamdeck-lib`; `actions` and `variables` kinds, logs forwarded to the host; passes the official `macrodeck-plugin test` conformance suite.
+- **`macrodeck-lib`** — Macro Deck 3 plugins over the out-of-process `macrodeck.plugin.v1` protocol (HTTP bootstrap + WebSocket). Built on `deck-core` like `streamdeck-lib`; `actions`, `variables` and `events` kinds, setup flows (`config-flow`) with their stored config, the plugin icon (`icons`), logs forwarded to the host; passes the official `macrodeck-plugin test` conformance suite.
 
 This file documents two things:
 
@@ -25,7 +25,7 @@ This file documents two things:
 | `crates/deck-input` | Keyboard/mouse simulation (`InputCombo`, `Key`, `Modifiers`, parser, Windows executor) + `InputAdapter` / `InputBusExt`. `build.rs` generates the `Key` enum (scan codes). | `deck-core` |
 | `crates/streamdeck-lib` | Stream Deck protocol (`SdClient`, `incoming`/`outgoing`), per-key `Action` trait + `ActionFactory`, action manager, threaded runtime, launch args, PI datasource helpers, `GlobalSettings`, hooks | `deck-core`, `deck-input`, `streamdeck-views-macros` |
 | `crates/streamdeck-views-macros` | Proc macros (`simple_action_factory!`, `#[view]` for protocol enums) | — |
-| `crates/macrodeck-lib` | Macro Deck 3: `Action` trait (`actions` kind: execute, dynamic options, button state, button icon), `VariableProvider` (`variables` kind), log forwarding (`init`, `host_log_layer`), `Plugin` builder, `MdClient` (`host.invoke`), `MdContextExt`, hooks, runtime thread + threaded session (bootstrap, WebSocket, reconnect/resume, health routes, host-process watch). No async runtime. Examples: `hello_plugin` + scripted `mock_host`. | `deck-core`, `deck-input`, `macrodeck-macros` |
+| `crates/macrodeck-lib` | Macro Deck 3: `Action` trait (`actions` kind: execute, dynamic options, button state, button icon), `VariableProvider` (`variables` kind), `EventProvider` (`events` kind), `SetupFlow` (`config-flow` kind) + config entries, the manifest icon (`icons` kind), log forwarding (`init`, `host_log_layer`), `Plugin` builder, `MdClient` (`host.invoke`), `MdContextExt`, hooks, runtime thread + threaded session (bootstrap, WebSocket, reconnect/resume, health routes, host-process watch). No async runtime. Examples: `hello_plugin` + scripted `mock_host`. | `deck-core`, `deck-input`, `macrodeck-macros` |
 | `crates/macrodeck-macros` | Proc macro `#[derive(ActionParams)]` (declare a Macro Deck action's form from its settings struct) | — |
 
 **Rules for the split:**
@@ -65,19 +65,24 @@ Same shape as `streamdeck-lib`, so the two read alike:
 
 | streamdeck-lib | macrodeck-lib | Notes |
 |---|---|---|
-| `Plugin` | `Plugin` (+ `.identity(name, version)`, `.add_variables(provider)`) | same builder methods: `add_action`, `add_adapter`, `add_extension`, `set_hooks` |
+| `Plugin` | `Plugin` (+ `.identity(name, version)`, `.add_variables(provider)`, `.add_events(provider)`, `.setup_flow(provider)`) | same builder methods: `add_action`, `add_adapter`, `add_extension`, `set_hooks` |
 | `Action` (per-key instance, `&mut self`) | `Action` (one shared object per type, `&self`, `Send + Sync`) | no per-key instances on Macro Deck: `definition()` + `execute(cx, req) -> ActionResult` |
-| `action_manager` | `action_registry` + `action_ops` (internal) | the `actions` capability: declare, describe, execute, options, state, icon; topic fan-out. `action_ops` holds the typed operation enum `ActionOp` and the result DTOs |
-| `SdClient`, `sd_protocol::{incoming, outgoing}` | `MdClient`, `md_protocol::wire` | `wire`: `Envelope<M>` around `PluginMessage` (sent) / `HostMessage` (received), serde-tagged by `type`, payloads named after the spec's schemas. `MdClient::invoke(api, op, args)` covers every host API; typed helpers on top (`notify`, `desktop_notification`) |
+| `action_manager` | `capability/actions/` (`registry`, `ops`) | the `actions` capability: declare, describe, execute, options, state, icon; topic fan-out. `ops` holds the typed operation enum `ActionOp` and the result DTOs |
+| `SdClient`, `sd_protocol::{incoming, outgoing}` | `MdClient` (`md_protocol/`), `md_protocol::wire` | `md_protocol/mod.rs` is the generic client (`invoke`, requests, the outbound queue); `catalog.rs` the protocol names it uses (host operations, host APIs, asset kinds); `assets.rs` and `notifications.rs` helpers that belong to no kind. `wire`: `Envelope<M>` around `PluginMessage` (sent) / `HostMessage` (received), serde-tagged by `type`, payloads named after the spec's schemas. `MdClient::invoke(api, op, args)` covers every host API; typed helpers on top (`notify`, `desktop_notification`, `publish_event`, `config_entries` / `config_string` / `config_secret` / `set_config_*`) |
 | `SdContextExt` (`cx.sd()`, `cx.globals()`, `cx.sdpi()`) | `MdContextExt` (`cx.md()`, `cx.data_dir()`, `cx.is_managed()`) | both on the shared `deck_core::Context` |
 | PI HTML + `sdpi` datasources | `ActionDefinition` + `Param` builders | the host renders the configuration form |
 | `bus` (`RuntimeMsg`) | `bus` (`RuntimeMsg`) | both wrap `deck_core::CoreMsg`; Macro Deck's adds session events and `host.state` pushes instead of SD in/out events |
-| `hooks` (`AppHooks`, SD `HookEvent`) | `hooks` (`AppHooks`, MD `HookEvent`) | `Init`, `Exit`, `SessionOpened`, `SessionLost`, `HostState { api, data }`, runtime mirrors |
+| `hooks` (`AppHooks`, SD `HookEvent`) | `hooks` (`AppHooks`, MD `HookEvent`) | `Init`, `Exit`, `SessionOpened`, `SessionLost`, `HostState { api, data }`, `ConfigChanged`, runtime mirrors |
 | `launch::run_plugin` (CLI args) | `launch::run_plugin` (supervisor env vars) | both block until the plugin should stop |
 | `runtime` (one thread + WebSocket reader) | `runtime` (runtime thread) + `session/` | see threading below |
-| — | `variables` + `variable_registry` + `variable_ops` | the `variables` capability: `VariableProvider` and its types; one declared capability per variable; `describe`, `get`, `set` (catalog operations answer empty) |
+| — | `capability/variables/` | the `variables` capability: `VariableProvider` and its types; one declared capability per variable; `describe`, `get`, `set` (catalog operations answer empty) |
+| — | `capability/events/` | the `events` capability at local id `provider`: `describe` (merged catalogue), `options`; occurrences go out as `event.publish` (`cx.md().publish_event`) |
+| global settings + PI | `capability/setup/` | the `config-flow` capability at local id `provider`: one `SetupFlow` per host session (`flow.start` / `flow.submit` / `flow.abandon`); the stored entries are read through the `config` host API |
+| — | `capability/icon.rs` | the `icons` capability at local id `icon`: the manifest's icon, described and uploaded as an `icon` asset on every connect |
 | `deck_core::init` (log file) | `host_log` (`init`, `init_with`, `host_log_layer`) | the log file plus a `tracing` layer that forwards to the host as `log.publish` batches |
-| — | `capability` (internal) | the trait one capability kind implements; the session dispatches by `kind` and knows nothing else about it |
+| — | `capability/mod.rs` (internal) | the trait one capability kind implements and `parse_op`; the session dispatches by `kind` and knows nothing else about it |
+
+**Source layout.** One folder per capability kind under `src/capability/<kind>/`: `mod.rs` the public API (the trait a plugin implements and its types), `ops.rs` the typed operations and wire DTOs, `registry.rs` the `Capability` implementation, `client.rs` the kind's `impl MdClient` helpers (`publish_event`, `config_*`, `refresh_variables`, …) with their argument structs. A kind's code, its host calls included, stays in its folder; `md_protocol/` grows only with protocol-level messages and names, never with a kind's helpers. A single-file kind (`icon.rs`) is fine while it stays small. Everything public is re-exported from the crate root and the prelude, so paths plugins use do not depend on this layout.
 
 **Threading.** Plain threads, no async runtime.
 
@@ -108,16 +113,25 @@ Same shape as `streamdeck-lib`, so the two read alike:
 - Variables are polled: the host calls `read` at each variable's refresh interval, on a worker thread, often. Answer from state the plugin already holds, as for `state`. `cx.md().refresh_variables(&ids)` asks for a read on the next poll (empty: all of them); `cx.md().variables_changed()` makes the host describe them again after the set itself changed. Push is for the catalog only, which is not implemented yet (`supportsCatalog: false`).
 - A variable's `id` is its declared local id and what profiles keep: stable lowercase kebab-case, never renamed. Its `name` is the template name (`^[a-z][a-z0-9_]*$`, prefixed with the plugin). Declare `.writable()` only on a variable whose writes `write` applies (conformance MDC0314); the runtime answers `NotWritable` and `NotFound` itself. At most 256 variables across the plugin; a repeated id is dropped.
 - Use `macrodeck_lib::init` (prelude), not `deck_core::init`: it adds `host_log_layer(INFO)` next to the log file, so `tracing` output reaches the host's log viewer. With a custom subscriber, add `host_log_layer(level)` to it. Logging never blocks: events wait in a bounded queue (warnings and errors in their own lane) and go out every 2 s within the host's rate and size limits; `log.publish` is not replayed, so a line logged just before exit may never arrive. Never log secrets.
-- A new capability kind implements `capability::Capability` next to its public API (as `action_registry` does for `actions`, `variable_registry` for `variables`), reads its operations with `capability::parse_op` into a serde-tagged enum like `action_ops::ActionOp` (with an `#[serde(other)] Unsupported` variant it answers with `ProtocolError::unsupported`), answers with `Serialize` DTOs, and is added to the `capabilities` list in `runtime::run`. The session needs no change. Never handle a kind as ad-hoc JSON in plugin code.
+- Events are fire-and-forget: `cx.md().publish_event(id, values)` never blocks and returns whether it was queued; an occurrence while no session is open is dropped, never replayed (conformance MDC0804). Publish the keys the event declares with `.payload(..)`; non-finite numbers go out as `null`. An event `id` is persisted in triggers: stable lowercase kebab-case, never renamed. `cx.md().events_changed()` after the set of events changed. Only pushed events: the host-scheduled kind is not offered.
+- A setup flow gets one `SetupFlow` instance per dialog session (made by `SetupFlowProvider::new(factory)`), so per-session state lives in its fields; a session ends on `Complete`, abandon, or 15 idle minutes. Expected failures are `FlowResult::error(step, msg).field_error(..)`, not panics. `input` holds secrets as plaintext: never log them or echo them in an error. `.single_entry()` when a second entry makes no sense, `.optional()` when the plugin runs without one.
+- Read the stored config with `cx.md().config_entries()`, `config_string(&entry.id, key)` and, for `Param::secret` / `Param::password` fields, `config_secret` (these block). Read it at `HookEvent::SessionOpened` and again at `HookEvent::ConfigChanged` (the user saved or removed an entry), on a thread of its own. The `config-entries` kind (taking part in storing an entry) is not implemented; the host then stores entries as the flow completed them.
+- The plugin icon is the file `manifest.json` names in `icon` (svg, png, jpg or webp, at most 8 MiB, a path inside the plugin directory); the manifest sits next to the executable. Without a usable one the `icons` kind is not declared.
+- `Param` types are the SDK's `ActionParameterType` names (`String`, `Number`, `Boolean`, `Secret`, `Password`, `Url`, `Choice`, `DynamicChoice`, `Color`, `File`, `Folder`); a slider is a `Number` with `showSlider`.
+- A new capability kind gets its own `capability/<kind>/` folder (see Source layout), implements `capability::Capability` in its `registry.rs`, reads its operations with `capability::parse_op` into a serde-tagged enum like `capability::actions::ops::ActionOp` (with an `#[serde(other)] Unsupported` variant it answers with `ProtocolError::unsupported`), answers with `Serialize` DTOs, and is added to the `capabilities` list in `runtime::run`. The session needs no change. Never handle a kind as ad-hoc JSON in plugin code.
 
 **Testing a Macro Deck plugin:**
 
 ```bash
 cargo test -p macrodeck-lib                                  # unit tests, including the spec drift tests
 cargo build -p macrodeck-lib --examples
-cargo run -p macrodeck-lib --example mock_host -- target/debug/examples/hello_plugin.exe   # scripted host, 53 checks
-# official suite (needs `dotnet tool install --global MacroDeck.Plugin.Cli`); manifest.json next to the exe:
+cargo run -p macrodeck-lib --example mock_host -- target/debug/examples/hello_plugin.exe   # scripted host, 66 checks
+# official suite (needs `dotnet tool install --global MacroDeck.Plugin.Cli`). The mock host copies
+# examples/bundle/ (manifest.json, icon.svg) next to the exe; against the bare executable:
 macrodeck-plugin test --executable <absolute path to hello_plugin.exe>
+# the manifest checks (MDC0104-0107) need a packed artifact: a folder with the exe, manifest.json and icon.svg
+macrodeck-plugin pack --source <that folder> --output hello.macroDeckPlugin
+macrodeck-plugin test --artifact <absolute path to hello.macroDeckPlugin>
 ```
 
 ---
@@ -642,6 +656,80 @@ impl VariableProvider for HelloVariables {
 ```
 
 Types: `Text`, `Numeric`, `Boolean`, `Color` (text, `#rrggbb`). A value is `VariableValue` (`From` a string, number, bool, or `Option` of them, `None` being unavailable). Definition options: `display_name`, `description`, `icon`, `unit`, `semantic_kind`, `decimal_places`, `refresh_every`, `attribute`, `writable` / `commit_on_release`, `not_shareable`, `configuration`. Override `declared_variables` (shown before configuration) and `depends_on_configuration` when the set changes with configuration.
+
+### Events
+
+An `EventProvider` declares the events the plugin raises; the user starts a flow from one with a trigger. Register it with `Plugin::add_events` and publish occurrences from anywhere (usually an adapter):
+
+```rust
+struct StudioEvents;
+
+impl EventProvider for StudioEvents {
+    fn events(&self, _cx: &Context) -> Vec<EventDefinition> {
+        vec![
+            EventDefinition::new("scene-changed", "Scene changed")
+                .category("Scenes")
+                .param(Param::dynamic_choice("sceneId", "Scene").placeholder("Any scene"))  // narrows the trigger
+                .payload(Param::text("sceneId", "Scene id"))                               // what an occurrence carries
+                .payload(Param::text("sceneName", "Scene")),
+        ]
+    }
+
+    fn options(&self, _cx: &Context, _event_id: &str, req: &OptionsRequest) -> OptionsResult {
+        OptionsResult::new([("intro".into(), "Intro".into())])   // fills the dynamic choice
+    }
+}
+
+// in an adapter thread:
+cx.md().publish_event("scene-changed", json!({ "sceneId": id, "sceneName": name }));
+```
+
+### Setup flows and stored config
+
+What a Stream Deck plugin keeps in global settings, a Macro Deck plugin asks for once in a setup flow; Macro Deck renders the dialog and stores the answers as a config entry (secret fields encrypted).
+
+```rust
+#[derive(Default)]
+struct BridgeSetup;
+
+impl SetupFlow for BridgeSetup {
+    fn start(&mut self, _cx: &Context, _flow: &FlowContext) -> FlowResult {
+        FlowResult::step(step())
+    }
+
+    fn submit(&mut self, _cx: &Context, _step: &str, input: &FlowInput, _flow: &FlowContext) -> FlowResult {
+        let s: BridgeSettings = input.settings().parse();        // same typed settings as actions
+        if !can_connect(&s.host, input.str("token").unwrap_or_default()) {
+            return FlowResult::error(step(), "Cannot reach the bridge.").field_error("host", "Check the address.");
+        }
+        FlowResult::complete("Light bridge")                     // every field is stored
+    }
+}
+
+fn step() -> FlowStep {
+    FlowStep::new("bridge")
+        .title("Connect the light bridge")
+        .instruction("Press the link button on the bridge.")
+        .field(Param::url("host", "Address").required())
+        .field(Param::secret("token", "API token").required())
+}
+
+Plugin::new().setup_flow(SetupFlowProvider::new(BridgeSetup::default).single_entry())
+```
+
+Read the entry where the plugin needs it, on a thread (the calls block), at `SessionOpened` and again at `ConfigChanged`:
+
+```rust
+let entry = cx.md().config_entries()?.into_iter().next();       // None until the user completed setup
+let host = cx.md().config_string(&entry.id, "host")?;
+let token = cx.md().config_secret(&entry.id, "token")?;          // never log it
+```
+
+`FlowResult` also has `external(url, resume_step_id)` (OAuth: `FlowContext` carries `redirect_uri`, `state` and, on the resumed step, `authorization_code`), `complete(..).with_value(key, FlowValue::Secret(token))` for values the user never typed, and `complete_without_entry()`. `FlowStep` has `description`, `copy_value`, `instruction_with_values`, `link`, `fields::<T: ActionParams>()` and `advanced(..)`.
+
+### Plugin icon
+
+Name the icon in `manifest.json` (`"icon": "icon.svg"`, next to the executable); the runtime declares the `icons` kind and uploads it on every connect. Nothing to write in code.
 
 ---
 

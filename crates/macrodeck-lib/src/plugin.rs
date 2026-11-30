@@ -3,9 +3,11 @@
 use deck_core::{Adapter, Extensions};
 use std::sync::Arc;
 
-use crate::actions::Action;
+use crate::capability::actions::Action;
+use crate::capability::events::EventProvider;
+use crate::capability::setup::SetupFlowProvider;
+use crate::capability::variables::VariableProvider;
 use crate::hooks::AppHooks;
-use crate::variables::VariableProvider;
 
 /// The assembled plugin: actions, variables, adapters, hooks, and extensions.
 pub struct Plugin {
@@ -13,6 +15,8 @@ pub struct Plugin {
     pub(crate) version: String,
     pub(crate) actions: Vec<Arc<dyn Action>>,
     pub(crate) variables: Vec<Arc<dyn VariableProvider>>,
+    pub(crate) events: Vec<Arc<dyn EventProvider>>,
+    pub(crate) setup: Option<SetupFlowProvider>,
     pub(crate) adapters: Vec<Arc<dyn Adapter + Send + Sync>>,
     pub(crate) exts: Extensions,
     pub(crate) hooks: AppHooks,
@@ -25,6 +29,8 @@ impl Default for Plugin {
             version: "0.0.0".into(),
             actions: vec![],
             variables: vec![],
+            events: vec![],
+            setup: None,
             adapters: vec![],
             exts: Extensions::new(),
             hooks: AppHooks::new(),
@@ -71,6 +77,24 @@ impl Plugin {
     }
 
     /// Add an adapter by value (chainable).
+    /// Declare events the plugin raises (the `events` kind); see [`EventProvider`].
+    pub fn add_events<P: EventProvider>(mut self, provider: P) -> Self {
+        self.events.push(Arc::new(provider));
+        self
+    }
+
+    pub fn add_events_arc(mut self, provider: Arc<dyn EventProvider>) -> Self {
+        self.events.push(provider);
+        self
+    }
+
+    /// The plugin's setup flow (the `config-flow` kind): what the user fills in once,
+    /// stored as config entries. A plugin has at most one; a later call replaces it.
+    pub fn setup_flow(mut self, provider: SetupFlowProvider) -> Self {
+        self.setup = Some(provider);
+        self
+    }
+
     pub fn add_adapter<A>(mut self, a: A) -> Self
     where
         A: Adapter + Send + Sync + 'static,

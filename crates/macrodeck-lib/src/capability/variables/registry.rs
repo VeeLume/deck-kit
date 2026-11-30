@@ -1,4 +1,4 @@
-// variable_registry.rs — the plugin's variable providers: the `variables` capability.
+// capability/variables/registry.rs — the plugin's variable providers: the `variables` capability.
 //!
 //! Mirrors the .NET SDK's handler: one declared capability per variable, at its id;
 //! `describe` lists every provider's variables; `get` and `set` go to the provider that
@@ -10,16 +10,16 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::actions::CancelToken;
+use crate::capability::actions::CancelToken;
+use crate::capability::variables::ops::{
+    self as variable_ops, DescribeResult, DiscoverResult, ReadingDto, ResolveResult, SetResult,
+    SetStatus, SubscribeResult, VariableOp,
+};
+use crate::capability::variables::{VariableDefinition, VariableProvider};
 use crate::capability::{Capability, parse_op};
 use crate::md_protocol::wire::{
     CapabilityInvoke, DeclaredCapability, ProtocolError, VersionRange, codes, to_data,
 };
-use crate::variable_ops::{
-    self, DescribeResult, DiscoverResult, ReadingDto, ResolveResult, SetResult, SetStatus,
-    SubscribeResult, VariableOp,
-};
-use crate::variables::{VariableDefinition, VariableProvider};
 
 /// `VariableLimits.MaxEagerVariablesPerProvider`, counted across the whole plugin (the
 /// host keeps the first ones and drops the rest).
@@ -149,7 +149,7 @@ impl Capability for VariableRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::variables::{VariableReading, VariableType, VariableValue, WriteResult};
+    use crate::capability::variables::{VariableReading, VariableType, VariableValue, WriteResult};
     use serde_json::json;
     use std::sync::Mutex;
 

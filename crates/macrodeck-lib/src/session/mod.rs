@@ -18,9 +18,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use crate::actions::CancelToken;
 use crate::bus::{RuntimeMsg, SessionEvent};
 use crate::capability::Capability;
+use crate::capability::actions::CancelToken;
 use crate::health::SessionStatus;
 use crate::launch::{LaunchConfig, Mode};
 use crate::md_protocol::MdClient;

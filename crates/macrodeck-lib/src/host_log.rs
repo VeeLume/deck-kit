@@ -26,9 +26,9 @@ use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::Context as LayerContext;
 use tracing_subscriber::registry::LookupSpan;
 
-use crate::actions::CancelToken;
+use crate::capability::actions::CancelToken;
 use crate::md_protocol::MdClient;
-use crate::md_protocol::wire::{LogEventDto, LogLevel};
+use crate::md_protocol::wire::{Envelope, LogEventDto, LogLevel, LogPublishPayload, PluginMessage};
 
 const WARN_CAPACITY: usize = 500;
 const REST_CAPACITY: usize = 1500;
@@ -339,6 +339,19 @@ impl Bucket {
 
     fn spend(&mut self, n: usize) {
         self.tokens -= n as f64;
+    }
+}
+
+impl MdClient {
+    /// Queue a `log.publish` batch. False when no session is attached.
+    pub(crate) fn publish_logs(&self, events: Vec<LogEventDto>, dropped: u64) -> bool {
+        let publish = PluginMessage::LogPublish {
+            payload: LogPublishPayload {
+                events,
+                dropped: (dropped > 0).then_some(dropped),
+            },
+        };
+        self.send(Envelope::new(publish).to_frame())
     }
 }
 

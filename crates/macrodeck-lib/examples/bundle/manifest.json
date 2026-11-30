@@ -1,0 +1,18 @@
+{
+  "$schema": "https://docs.macro-deck.app/schemas/plugin-manifest-v1.schema.json",
+  "manifestVersion": 1,
+  "id": "com.example.hello-rust",
+  "name": "Hello Rust",
+  "version": "0.1.0",
+  "description": "A macrodeck plugin example",
+  "entrypoints": {
+    "win-x64": {
+      "executable": "hello_plugin.exe"
+    }
+  },
+  "license": "MIT",
+  "compatibility": {
+    "macroDeck": ">=3.0.0-0"
+  },
+  "icon": "icon.svg"
+}

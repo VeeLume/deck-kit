@@ -1,16 +1,25 @@
-// capability.rs — one capability kind the plugin serves (`actions`, `variables`, …).
+// capability/mod.rs — one capability kind the plugin serves (`actions`, `variables`, …).
 //!
 //! The session knows nothing about what a kind does: it finds the [`Capability`] by
 //! `kind`, runs `invoke` on a worker thread and sends back what it returns. Supporting a
-//! new kind means implementing this trait next to its public API, as `action_registry`
+//! new kind means implementing this trait next to its public API, as `capability/actions/registry.rs`
 //! does for actions, and registering it in `runtime::run`.
+
+pub(crate) mod actions;
+pub(crate) mod events;
+pub(crate) mod icon;
+pub(crate) mod setup;
+pub(crate) mod variables;
 
 use deck_core::Context;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::actions::CancelToken;
+use crate::capability::actions::CancelToken;
 use crate::md_protocol::wire::{CapabilityInvoke, DeclaredCapability, ProtocolError, codes};
+
+/// The one local id a provider-shaped kind (`events`, `config-flow`, …) declares.
+pub(crate) const PROVIDER_LOCAL_ID: &str = "provider";
 
 pub(crate) trait Capability: Send + Sync + 'static {
     /// The protocol's name for the kind (`"actions"`).

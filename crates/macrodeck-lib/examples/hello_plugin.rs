@@ -2,7 +2,9 @@
 //! actions as structs with `ActionStatic` ids, an extension for shared state, a topic, an
 //! adapter (a plain `deck-core` adapter that would run unchanged on Stream Deck), an
 //! action with dynamic options, button state and icon, one that asks the pressing client
-//! to pick something, variables (one of them writable), and logs forwarded to the host.
+//! to pick something, variables (one of them writable), an event raised when a light is
+//! toggled, a setup flow whose stored entry a hook reads, and logs forwarded to the host.
+//! `examples/bundle/` holds its manifest and icon.
 //!
 //! Run it against the scripted mock host:
 //!   cargo run -p macrodeck-lib --example mock_host -- target/debug/examples/hello_plugin.exe
@@ -10,7 +12,7 @@
 use constcat::concat;
 use crossbeam_channel::{bounded, select, tick};
 use macrodeck_lib::prelude::*;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -209,6 +211,9 @@ impl Action for ToggleLight {
         };
         drop(on);
         tracing::info!(light = %s.light, brightness = s.brightness, now_on, "toggled");
+        // A trigger on "Light toggled" (narrowed to this light, or any) runs its flow.
+        cx.md()
+            .publish_event(LIGHT_TOGGLED, json!({ "light": s.light, "on": now_on }));
         // Other buttons following this light should read their state again now.
         cx.md().state_changed(Self::ID);
         // Name the state `state` will report next, so the button follows at once.
@@ -257,6 +262,112 @@ impl Action for ToggleLight {
         const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
         STANDARD.decode(PIXEL).ok().map(IconContent::png)
     }
+}
+
+// ---- events ----------------------------------------------------------------
+
+const LIGHT_TOGGLED: &str = "light-toggled";
+
+/// "Light toggled", raised by `ToggleLight`. The user can narrow a trigger to one light
+/// (a dynamic choice) and use `light` and `on` in the flow it runs.
+pub struct HelloEvents;
+
+impl EventProvider for HelloEvents {
+    fn events(&self, _cx: &Context) -> Vec<EventDefinition> {
+        vec![
+            EventDefinition::new(LIGHT_TOGGLED, "Light toggled")
+                .category("Lights")
+                .param(Param::dynamic_choice("light", "Light").placeholder("Any light"))
+                .payload(Param::text("light", "Light"))
+                .payload(Param::toggle("on", "On")),
+        ]
+    }
+
+    fn options(&self, _cx: &Context, _event_id: &str, req: &OptionsRequest) -> OptionsResult {
+        match req.parameter.as_str() {
+            "light" => OptionsResult::new([
+                ("kitchen".into(), "Kitchen".into()),
+                ("desk".into(), "Desk lamp".into()),
+            ]),
+            _ => OptionsResult::default(),
+        }
+    }
+}
+
+// ---- setup flow --------------------------------------------------------------
+
+/// The one-time setup: where the light bridge is and its API token. Macro Deck renders
+/// the form and stores the answers (the token encrypted) as a config entry.
+#[derive(Default)]
+pub struct BridgeSetup {
+    /// Failed attempts in this dialog: per-session state lives in the flow.
+    attempts: u32,
+}
+
+#[derive(ActionSettings, ActionParams)]
+struct BridgeSettings {
+    #[param(
+        label = "Bridge address",
+        placeholder = "http://192.168.1.20",
+        required
+    )]
+    host: String,
+}
+
+impl BridgeSetup {
+    fn step() -> FlowStep {
+        FlowStep::new("bridge")
+            .title("Connect the light bridge")
+            .instruction("Press the link button on the bridge.")
+            .fields::<BridgeSettings>()
+            .field(Param::secret("token", "API token").required())
+    }
+}
+
+impl SetupFlow for BridgeSetup {
+    fn start(&mut self, _cx: &Context, _flow: &FlowContext) -> FlowResult {
+        FlowResult::step(Self::step())
+    }
+
+    fn submit(
+        &mut self,
+        _cx: &Context,
+        _step: &str,
+        input: &FlowInput,
+        _flow: &FlowContext,
+    ) -> FlowResult {
+        let s: BridgeSettings = input.settings().parse();
+        if !s.host.starts_with("http://") && !s.host.starts_with("https://") {
+            self.attempts += 1;
+            return FlowResult::error(Self::step(), format!("Attempt {} failed.", self.attempts))
+                .field_error("host", "Enter an http:// or https:// address.");
+        }
+        // Both fields are stored; `token` encrypted, because it is a secret field.
+        FlowResult::complete("Light bridge")
+    }
+}
+
+/// Read the stored setup (at connect and whenever it changes). The reads block on the
+/// host, so they run on a thread of their own, never on the hook's runtime thread.
+fn load_bridge(cx: &Context) {
+    let cx = cx.clone();
+    std::thread::spawn(move || {
+        let read = || -> anyhow::Result<()> {
+            let md = cx.md();
+            let Some(entry) = md.config_entries()?.into_iter().next() else {
+                tracing::info!("bridge not set up yet");
+                return Ok(());
+            };
+            let host = md.config_string(&entry.id, "host")?;
+            // Never log a secret; whether there is one is fine.
+            let has_token = md.config_secret(&entry.id, "token")?.is_some();
+            tracing::info!(title = %entry.title, host = ?host, has_token, "bridge configured");
+            Ok(())
+        };
+        if let Err(e) = read() {
+            tracing::warn!("reading the bridge setup: {e}");
+        }
+    });
 }
 
 // ---- variables -------------------------------------------------------------
@@ -364,10 +475,13 @@ fn main() -> anyhow::Result<()> {
         .init();
     tracing::info!(plugin = PLUGIN_ID, "starting");
 
-    let hooks = AppHooks::new().append(|_cx, ev| {
-        if let HookEvent::SessionOpened { resumed, .. } = ev {
+    let hooks = AppHooks::new().append(|cx, ev| match ev {
+        HookEvent::SessionOpened { resumed, .. } => {
             tracing::info!(resumed, "hook: session opened");
+            load_bridge(cx);
         }
+        HookEvent::ConfigChanged => load_bridge(cx),
+        _ => {}
     });
 
     let plugin = Plugin::new()
@@ -377,6 +491,8 @@ fn main() -> anyhow::Result<()> {
         .add_action(ToggleLight)
         .add_action(PickTrack)
         .add_variables(HelloVariables)
+        .add_events(HelloEvents)
+        .setup_flow(SetupFlowProvider::new(BridgeSetup::default).single_entry())
         .add_adapter(HeartbeatAdapter)
         .add_extension(Arc::new(Stats::default()))
         .add_extension(Arc::new(Lights::default()))

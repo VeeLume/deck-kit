@@ -8,6 +8,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,6 +43,15 @@ impl Report {
 
 /// `log.publish` batches the plugin sent; `recv` sets them aside so checks see the rest.
 static LOGS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+/// `event.publish` frames, set aside like the logs: fire-and-forget, in no fixed order.
+static EVENTS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+/// The plugin icon's `asset.*` frames. The plugin sends them on each connect, from a
+/// thread of its own, so `recv` acknowledges them wherever they fall.
+static ICON_UPLOADS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+/// The `config` host API: the stored entry (after the setup check saves one) and every
+/// call the plugin made, answered from `recv` wherever they fall.
+static CONFIG_ENTRY: Mutex<Option<Value>> = Mutex::new(None);
+static CONFIG_CALLS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 
 fn id() -> String {
     uuid::Uuid::now_v7().to_string()
@@ -133,6 +143,43 @@ async fn recv(sock: &mut WebSocket, within: Duration) -> Option<Value> {
                     LOGS.lock().unwrap().push(v);
                     continue;
                 }
+                if v["type"] == "event.publish" {
+                    EVENTS.lock().unwrap().push(v);
+                    continue;
+                }
+                let icon_frame = {
+                    let uploads = ICON_UPLOADS.lock().unwrap();
+                    (v["type"] == "asset.begin" && v["payload"]["kind"] == "icon")
+                        || (matches!(v["type"].as_str(), Some("asset.chunk" | "asset.commit"))
+                            && uploads
+                                .iter()
+                                .any(|b| b["payload"]["assetId"] == v["payload"]["assetId"]))
+                };
+                if v["type"] == "host.invoke" && v["payload"]["api"] == "config" {
+                    let entry = CONFIG_ENTRY.lock().unwrap().clone();
+                    let args = &v["payload"]["arguments"];
+                    let data = match (v["payload"]["operation"].as_str(), &entry) {
+                        (Some("entries"), None) => json!([]),
+                        (Some("entries"), Some(e)) => json!([{"id": e["id"], "title": e["title"]}]),
+                        (Some("get-string" | "get-secret"), Some(e))
+                            if args["entryId"] == e["id"] =>
+                        {
+                            e["values"][args["key"].as_str().unwrap_or_default()].clone()
+                        }
+                        _ => Value::Null,
+                    };
+                    CONFIG_CALLS.lock().unwrap().push(v.clone());
+                    let reply = json!({"type":"host.result","id":id(),"correlationId":v["id"],"payload":{"data":data}});
+                    let _ = send(sock, reply).await;
+                    continue;
+                }
+                if icon_frame {
+                    let ack = json!({"type":"asset.ack","id":id(),"correlationId":v["id"],
+                        "payload":{"assetId":v["payload"]["assetId"],"accepted":true}});
+                    ICON_UPLOADS.lock().unwrap().push(v);
+                    let _ = send(sock, ack).await;
+                    continue;
+                }
                 if v["type"] == "session.ping" {
                     let _ = send(
                         sock,
@@ -187,6 +234,13 @@ async fn main() -> anyhow::Result<()> {
     };
     let health = format!("http://127.0.0.1:{health_port}");
 
+    // The bundle's manifest (with its icon) goes next to the executable, as installed.
+    let bundle = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/bundle");
+    let exe_dir = Path::new(&exe).parent().expect("the plugin's directory");
+    for file in ["manifest.json", "icon.svg"] {
+        std::fs::copy(bundle.join(file), exe_dir.join(file))?;
+    }
+
     let mut child = tokio::process::Command::new(&exe)
         .env("MACRO_DECK_PLUGIN_MODE", "Managed")
         .env("MACRO_DECK_PLUGIN_HOST_URL", &host_url)
@@ -220,8 +274,22 @@ async fn main() -> anyhow::Result<()> {
         let caps = req["capabilities"].as_array().cloned().unwrap_or_default();
         let of = |kind: &str| caps.iter().filter(|c| c["kind"] == kind).count();
         r.check(
-            "session request declares four actions and three variables",
-            of("actions") == 4 && of("variables") == 3 && caps.len() == 7,
+            "session request declares four actions, three variables, events and the icon",
+            of("actions") == 4
+                && of("variables") == 3
+                && of("events") == 1
+                && of("icons") == 1
+                && of("config-flow") == 1
+                && caps.len() == 10,
+            req,
+        );
+        r.check(
+            "the events provider is declared at `provider`, capability version 1",
+            caps.iter().any(|c| {
+                c["kind"] == "events"
+                    && c["localId"] == "provider"
+                    && c["versionRange"] == json!({"minimum":1,"maximum":1})
+            }),
             req,
         );
         let brightness = caps
@@ -283,7 +351,7 @@ async fn main() -> anyhow::Result<()> {
         res["type"] == "capability.result"
             && res["correlationId"] == inv["id"]
             && actions.len() == 4
-            && actions[0]["parameters"][0]["type"] == "Text",
+            && actions[0]["parameters"][0]["type"] == "String",
         &res,
     );
     let light = actions
@@ -295,7 +363,8 @@ async fn main() -> anyhow::Result<()> {
         "an action describes its form and what it provides",
         light["parameters"][0]["type"] == "DynamicChoice"
             && light["parameters"][0]["dynamicOptions"] == true
-            && light["parameters"][1]["type"] == "Slider"
+            && light["parameters"][1]["type"] == "Number"
+            && light["parameters"][1]["showSlider"] == true
             && light["parameters"][1]["defaultValue"] == 100
             && light["supportsDynamicOptions"] == true
             && light["providesState"] == true
@@ -421,6 +490,36 @@ async fn main() -> anyhow::Result<()> {
     r.check(
         "variables/get of an unknown variable -> CAPABILITY_UNAVAILABLE",
         res["correlationId"] == inv["id"] && res["error"]["code"] == "CAPABILITY_UNAVAILABLE",
+        &res,
+    );
+
+    // --- events
+    let inv = invoke("events", "provider", "describe", json!({}));
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    let event = &res["payload"]["data"]["events"][0];
+    r.check(
+        "events/describe lists the event with its filter and payload",
+        res["payload"]["data"]["providerName"] == "Hello Rust"
+            && res["payload"]["data"]["hasDynamicEventOptions"] == true
+            && event["localId"] == "light-toggled"
+            && event["deliveryKind"] == "Push"
+            && event["configurationParameters"][0]["type"] == "DynamicChoice"
+            && event["payloadParameters"][1]["name"] == "on",
+        &res,
+    );
+    let inv = invoke(
+        "events",
+        "provider",
+        "options",
+        json!({"eventId":"light-toggled","parameterName":"light","currentParameters":{}}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "events/options fills the event's dynamic choice",
+        res["correlationId"] == inv["id"]
+            && res["payload"]["data"]["options"][1] == json!({"value":"desk","label":"Desk lamp"}),
         &res,
     );
 
@@ -832,7 +931,160 @@ async fn main() -> anyhow::Result<()> {
         &res,
     );
 
+    // --- the setup flow
+    let inv = invoke("config-flow", "*", "describe", json!({}));
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "config-flow/describe: one entry, required, step forms",
+        res["payload"]["data"]
+            == json!({"allowsMultipleConfigurations":false,"servesConfigUiTree":false,"requiresConfiguration":true}),
+        &res,
+    );
+    let oauth = json!({"redirectUri":"http://127.0.0.1/callback","state":"st"});
+    let inv = invoke(
+        "config-flow",
+        "provider",
+        "flow.start",
+        json!({"sessionId":"setup-1","oAuth":oauth}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    let step = &res["payload"]["data"]["nextStep"];
+    r.check(
+        "flow.start shows the first step with its fields",
+        res["payload"]["data"]["kind"] == "Step"
+            && step["stepId"] == "bridge"
+            && step["instructions"][0]["text"].is_string()
+            && step["fields"][0]["name"] == "host"
+            && step["fields"][1]
+                == json!({"name":"token","type":"Secret","label":"API token","required":true}),
+        &res,
+    );
+    let submit = |input: Value| {
+        invoke(
+            "config-flow",
+            "provider",
+            "flow.submit",
+            json!({"sessionId":"setup-1","stepId":"bridge","input":input,"oAuth":oauth}),
+        )
+    };
+    let inv = submit(json!({"host":"bridge.local","token":"secret-1"}));
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "flow.submit with a bad value shows the step again with a field error",
+        res["payload"]["data"]["kind"] == "Error"
+            && res["payload"]["data"]["errorMessage"] == "Attempt 1 failed."
+            && res["payload"]["data"]["fieldErrors"]["host"].is_string(),
+        &res,
+    );
+    let inv = submit(json!({"host":"http://bridge.local","token":"secret-1"}));
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "flow.submit completes the entry",
+        res["payload"]["data"]["kind"] == "Complete"
+            && res["payload"]["data"]["entryTitle"] == "Light bridge",
+        &res,
+    );
+    let inv = submit(json!({"host":"http://bridge.local"}));
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "a completed setup session is gone",
+        res["error"]["code"] == "CAPABILITY_UNAVAILABLE",
+        &res,
+    );
+
+    // The host stores the entry and tells the plugin, which reads it back.
+    *CONFIG_ENTRY.lock().unwrap() = Some(json!({
+        "id": "0195f0aa-0000-7000-8000-000000000001", "title": "Light bridge",
+        "values": {"host": "http://bridge.local", "token": "secret-1"},
+    }));
+    CONFIG_CALLS.lock().unwrap().clear();
+    send(
+        &mut sock,
+        json!({"type":"host.state","id":id(),"payload":{"api":"config"}}),
+    )
+    .await?;
+    let _ = collect(&mut sock, Duration::from_millis(800)).await;
+    {
+        let calls = CONFIG_CALLS.lock().unwrap().clone();
+        let op = |name: &str, key: &str| {
+            calls.iter().any(|c| {
+                c["payload"]["operation"] == name
+                    && (key.is_empty()
+                        || c["payload"]["arguments"]
+                            == json!({"entryId":"0195f0aa-0000-7000-8000-000000000001","key":key}))
+            })
+        };
+        r.check(
+            "host.state for config makes the plugin read its entries, a value and a secret",
+            op("entries", "") && op("get-string", "host") && op("get-secret", "token"),
+            format!("{calls:?}"),
+        );
+    }
+
+    // --- the plugin icon
+    let inv = invoke("icons", "*", "describe", json!({}));
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    let described = res["payload"]["data"].clone();
+    let icon_svg = std::fs::read(bundle.join("icon.svg"))?;
+    r.check(
+        "icons/describe names the manifest icon: svg media type, its size and hash",
+        described["mimeType"] == "image/svg+xml"
+            && described["byteLength"] == icon_svg.len()
+            && described["contentHash"]
+                .as_str()
+                .is_some_and(|h| h.len() == 64),
+        &res,
+    );
+    {
+        let uploads = ICON_UPLOADS.lock().unwrap().clone();
+        let begin = uploads.iter().find(|f| f["type"] == "asset.begin");
+        r.check(
+            "the icon goes up as an `icon` asset at connect, under the described hash",
+            begin.is_some_and(|b| {
+                b["payload"]["contentHash"] == described["contentHash"]
+                    && b["payload"]["mimeType"] == "image/svg+xml"
+                    && b["payload"]["totalBytes"] == icon_svg.len()
+            }) && uploads.iter().any(|f| f["type"] == "asset.commit"),
+            format!("{uploads:?}"),
+        );
+    }
+
+    // --- events raised by a handler
+    {
+        let published = EVENTS.lock().unwrap().clone();
+        r.check(
+            "a handler's publish_event reaches the host as event.publish",
+            published.first().is_some_and(|e| {
+                e["payload"]
+                    == json!({"eventId":"light-toggled","parameters":{"light":"kitchen","on":true}})
+            }),
+            format!("{published:?}"),
+        );
+    }
+
     // --- logs forwarded to the host
+    // The plugin sends its logs every 2 s; give the last ones (the config read) time.
+    let logged = |prefix: &str| {
+        LOGS.lock().unwrap().iter().any(|b| {
+            b["payload"]["events"].as_array().is_some_and(|e| {
+                e.iter().any(|e| {
+                    e["renderedMessage"]
+                        .as_str()
+                        .is_some_and(|m| m.starts_with(prefix))
+                })
+            })
+        })
+    };
+    let wait_until = Instant::now() + Duration::from_secs(4);
+    while !logged("bridge configured") && Instant::now() < wait_until {
+        let _ = collect(&mut sock, Duration::from_millis(250)).await;
+    }
     {
         let batches = LOGS.lock().unwrap().clone();
         let events: Vec<&Value> = batches
@@ -853,6 +1105,20 @@ async fn main() -> anyhow::Result<()> {
                     && e["timestamp"].is_string()
             }),
             format!("{} batches, {:?}", batches.len(), toggled),
+        );
+        let configured = events.iter().find(|e| {
+            e["renderedMessage"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("bridge configured"))
+        });
+        r.check(
+            "the plugin read the stored entry: its value, and that a secret is there",
+            configured.is_some_and(|e| {
+                e["properties"]["host"] == "Some(\"http://bridge.local\")"
+                    && e["properties"]["has_token"] == "true"
+                    && !e.to_string().contains("secret-1")
+            }),
+            format!("{configured:?}"),
         );
         r.check(
             "log batches stay within 64 events",

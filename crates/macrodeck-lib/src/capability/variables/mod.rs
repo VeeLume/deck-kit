@@ -1,4 +1,4 @@
-// variables.rs — variables a plugin supplies (the `variables` capability kind).
+// capability/variables/mod.rs — variables a plugin supplies (the `variables` capability kind).
 //!
 //! A [`VariableProvider`] lists [`VariableDefinition`]s and answers reads (and, for a
 //! variable declared writable, writes). The user then has `{{ vars.<name> }}` in labels,
@@ -41,12 +41,16 @@
 //! }
 //! ```
 
+pub(crate) mod client;
+pub(crate) mod ops;
+pub(crate) mod registry;
+
 use deck_core::Context;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use crate::variable_ops::{DefinitionDto, Materialization, WriteDto};
+use crate::capability::variables::ops::{DefinitionDto, Materialization, WriteDto};
 
 /// Supplies variables to Macro Deck. Register with `Plugin::add_variables`; several
 /// providers may be registered, and their variables are offered together.

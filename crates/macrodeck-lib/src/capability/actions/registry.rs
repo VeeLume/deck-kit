@@ -1,4 +1,4 @@
-// action_registry.rs — the plugin's action types: the `actions` capability (declare,
+// capability/actions/registry.rs — the plugin's action types: the `actions` capability (declare,
 // describe, execute, options, state, icon) and the notify fan-out.
 //! Counterpart of streamdeck-lib's `action_manager`, without per-key instances.
 
@@ -7,10 +7,11 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::action_ops::{
-    self, ActionOp, DescribeResult, IconContentResult, IconResult, OptionsResultDto, StateResult,
+use crate::capability::actions::ops::{
+    self as action_ops, ActionOp, DescribeResult, IconContentResult, IconResult, OptionsResultDto,
+    StateResult,
 };
-use crate::actions::{Action, CancelToken};
+use crate::capability::actions::{Action, CancelToken};
 use crate::capability::{Capability, parse_op};
 use crate::context::MdContextExt;
 use crate::md_protocol::wire::{
@@ -126,7 +127,7 @@ impl Capability for ActionRegistry {
                     // Bytes travel over the asset pipeline, never inside the reply.
                     Some(content) => {
                         let hash = cx.md().upload_asset(
-                            "action-icon",
+                            crate::md_protocol::asset_kinds::ACTION_ICON,
                             &content.media_type,
                             &content.bytes,
                         )?;

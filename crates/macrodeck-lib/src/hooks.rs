@@ -24,6 +24,11 @@ pub enum HookEvent<'a> {
         api: &'a str,
         data: &'a Value,
     },
+    /// The user saved or removed a config entry (the setup flow's result): read the
+    /// entries again with `cx.md().config_entries()`. Fired before the `HostState` for
+    /// `config`. The handler runs on the runtime thread, so hand the (blocking) reads to a
+    /// thread of their own.
+    ConfigChanged,
 
     // Runtime mirrors
     ActionNotify(&'a ErasedTopic),
