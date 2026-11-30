@@ -313,15 +313,25 @@ async fn main() -> anyhow::Result<()> {
         let caps = req["capabilities"].as_array().cloned().unwrap_or_default();
         let of = |kind: &str| caps.iter().filter(|c| c["kind"] == kind).count();
         r.check(
-            "session request declares five actions, three variables, events, the icon, layouts and devices",
-            of("actions") == 5
+            "session request declares six actions, three variables, events, the icon, layouts, devices and ui",
+            of("actions") == 6
                 && of("variables") == 3
                 && of("events") == 1
                 && of("icons") == 1
                 && of("config-flow") == 1
                 && of("layout-provider") == 1
                 && of("device-provider") == 1
-                && caps.len() == 13,
+                && of("ui") == 1
+                && caps.len() == 15,
+            req,
+        );
+        r.check(
+            "the UI provider is declared at `provider`, capability version 1",
+            caps.iter().any(|c| {
+                c["kind"] == "ui"
+                    && c["localId"] == "provider"
+                    && c["versionRange"] == json!({"minimum":1,"maximum":1})
+            }),
             req,
         );
         r.check(
@@ -390,7 +400,7 @@ async fn main() -> anyhow::Result<()> {
         "actions/describe returns the catalogue, correlated",
         res["type"] == "capability.result"
             && res["correlationId"] == inv["id"]
-            && actions.len() == 5
+            && actions.len() == 6
             && actions[0]["parameters"][0]["type"] == "String",
         &res,
     );
@@ -762,6 +772,255 @@ async fn main() -> anyhow::Result<()> {
     r.check(
         "then the execute answers",
         res["correlationId"] == inv["id"] && res["payload"]["data"].is_object(),
+        &res,
+    );
+
+    // --- a dialog the plugin serves itself: the `ui` kind
+    let res = {
+        send(&mut sock, invoke("ui", "provider", "describe", json!({}))).await?;
+        recv(&mut sock, t).await.unwrap_or_default()
+    };
+    r.check(
+        "ui/describe offers dialogs at UI model version 4",
+        res["payload"]["data"]
+            == json!({"surfaces":[{"kind":"dialog","sessionMode":"exclusive"}],"uiModelVersion":4}),
+        &res,
+    );
+
+    let inv = invoke(
+        "actions",
+        "pick-light",
+        "execute",
+        json!({"parameters":{},"originClientId":"client-1"}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let call = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "a modal names the live execute, the client, the dialog and asks for the answer",
+        call["type"] == "host.invoke"
+            && call["payload"]["api"] == "action-interactions"
+            && call["payload"]["operation"] == "show-modal"
+            && call["payload"]["arguments"]
+                == json!({"executeCorrelationId": inv["id"], "originClientId": "client-1",
+                          "viewId": "light-picker", "title": "Which light?",
+                          "data": {"asked": "pick-light"}, "awaitResult": true}),
+        &call,
+    );
+    send(
+        &mut sock,
+        json!({"type":"host.result","id":id(),"correlationId":call["id"],
+               "payload":{"data":{"opened":true,"modalId":"modal-1"}}}),
+    )
+    .await?;
+
+    let dialog = |view: &str| {
+        json!({"sessionId":"ui-1","surfaceKind":"dialog","sessionMode":"exclusive",
+               "surfaceAttributes":{"modalId":"modal-1","viewId":view,"data":{"asked":"pick-light"},
+                                    "culture":"de","hourCycle":"h23"},
+               "uiModelVersion":4})
+    };
+    send(
+        &mut sock,
+        invoke("ui", "provider", "session.open", dialog("nope")),
+    )
+    .await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "a dialog the plugin does not serve is declined",
+        res["payload"]["data"]["accepted"] == false,
+        &res,
+    );
+    send(
+        &mut sock,
+        invoke("ui", "provider", "session.open", dialog("light-picker")),
+    )
+    .await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "the plugin's dialog opens at the host's model version",
+        res["payload"]["data"] == json!({"accepted":true,"negotiatedUiModelVersion":4}),
+        &res,
+    );
+
+    let snap = invoke(
+        "ui",
+        "provider",
+        "session.snapshot",
+        json!({"sessionId":"ui-1"}),
+    );
+    send(&mut sock, snap.clone()).await?;
+    let got = collect(&mut sock, Duration::from_millis(500)).await;
+    let answered = got.iter().any(|m| m["correlationId"] == snap["id"]);
+    let tree_call = got
+        .iter()
+        .find(|m| m["type"] == "host.invoke" && m["payload"]["operation"] == "snapshot")
+        .cloned()
+        .unwrap_or_default();
+    let tree = &tree_call["payload"]["arguments"]["tree"];
+    let kitchen = &tree["root"]["children"][0]["children"][0];
+    r.check(
+        "session.snapshot is answered and the tree follows as ui/snapshot",
+        answered
+            && tree_call["payload"]["api"] == "ui"
+            && tree_call["payload"]["arguments"]["sessionId"] == "ui-1"
+            && tree["revision"] == 0
+            && tree["surface"]["kind"] == "dialog"
+            && tree["root"]["id"] == "picker",
+        format!("{got:?}"),
+    );
+    r.check(
+        "a light's row answers the dialog with its id",
+        kitchen["id"] == "picker.lights.kitchen"
+            && kitchen["type"] == "ui.button"
+            && kitchen["properties"]["answer"] == "kitchen"
+            && kitchen["properties"]["events"] == json!(["press"])
+            && kitchen["children"][0]["properties"]["text"] == "Kitchen",
+        kitchen,
+    );
+    send(
+        &mut sock,
+        json!({"type":"host.result","id":id(),"correlationId":tree_call["id"],"payload":{"data":{}}}),
+    )
+    .await?;
+
+    let press = invoke(
+        "ui",
+        "provider",
+        "session.event",
+        json!({"sessionId":"ui-1","nodeId":"picker.hint","name":"press","revision":0,"clientId":"client-1"}),
+    );
+    send(&mut sock, press.clone()).await?;
+    let got = collect(&mut sock, Duration::from_millis(500)).await;
+    let patch_call = got
+        .iter()
+        .find(|m| m["type"] == "host.invoke" && m["payload"]["operation"] == "patch")
+        .cloned()
+        .unwrap_or_default();
+    r.check(
+        "an event's change goes out as ui/patch from the session's revision",
+        got.iter().any(|m| m["correlationId"] == press["id"])
+            && patch_call["payload"]["arguments"]["patch"]
+                == json!({"fromRevision":0,"toRevision":1,"operations":[
+                    {"op":"set-properties","nodeId":"picker.hint.text",
+                     "properties":{"text":"Add lights in the bridge setup."}}]}),
+        format!("{got:?}"),
+    );
+    send(
+        &mut sock,
+        json!({"type":"host.result","id":id(),"correlationId":patch_call["id"],"payload":{"data":{}}}),
+    )
+    .await?;
+    let flush = invoke(
+        "ui",
+        "provider",
+        "session.flush",
+        json!({"sessionId":"ui-1"}),
+    );
+    send(&mut sock, flush.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "session.flush answers once the patch was sent",
+        res["correlationId"] == flush["id"] && res["type"] == "capability.result",
+        &res,
+    );
+    let early = recv(&mut sock, Duration::from_millis(200)).await;
+    r.check(
+        "the execute waits for the person",
+        early.is_none(),
+        format!("{early:?}"),
+    );
+
+    let answer = invoke(
+        "ui",
+        "provider",
+        "modal.result",
+        json!({"modalId":"modal-1","cancelled":false,"value":"kitchen"}),
+    );
+    send(&mut sock, answer.clone()).await?;
+    let got = collect(&mut sock, Duration::from_millis(500)).await;
+    let notify = got
+        .iter()
+        .find(|m| m["type"] == "host.invoke" && m["payload"]["api"] == "notifications")
+        .cloned()
+        .unwrap_or_default();
+    r.check(
+        "the answer reaches the waiting execute",
+        got.iter().any(|m| m["correlationId"] == answer["id"])
+            && notify["payload"]["arguments"]["message"] == "You picked Kitchen",
+        format!("{got:?}"),
+    );
+    send(
+        &mut sock,
+        json!({"type":"host.result","id":id(),"correlationId":notify["id"],"payload":{"data":{}}}),
+    )
+    .await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "then the execute succeeds",
+        res["correlationId"] == inv["id"] && res["payload"]["data"].is_object(),
+        &res,
+    );
+    let close = invoke(
+        "ui",
+        "provider",
+        "session.close",
+        json!({"sessionId":"ui-1","reason":"answered"}),
+    );
+    send(&mut sock, close.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "session.close is answered",
+        res["correlationId"] == close["id"],
+        &res,
+    );
+
+    // Dismissed: the execute ends without asking anything more.
+    let inv = invoke(
+        "actions",
+        "pick-light",
+        "execute",
+        json!({"parameters":{},"originClientId":"client-1"}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let call = recv(&mut sock, t).await.unwrap_or_default();
+    send(
+        &mut sock,
+        json!({"type":"host.result","id":id(),"correlationId":call["id"],
+               "payload":{"data":{"opened":true,"modalId":"modal-2"}}}),
+    )
+    .await?;
+    let dismissed = invoke(
+        "ui",
+        "provider",
+        "modal.result",
+        json!({"modalId":"modal-2","cancelled":true}),
+    );
+    send(&mut sock, dismissed).await?;
+    let got = collect(&mut sock, Duration::from_millis(500)).await;
+    r.check(
+        "a dismissed dialog ends the execute, with nothing more asked",
+        got.iter()
+            .any(|m| m["correlationId"] == inv["id"] && m["payload"]["data"].is_object())
+            && got.iter().all(|m| m["type"] != "host.invoke"),
+        format!("{got:?}"),
+    );
+
+    // Nobody to show it to.
+    let inv = invoke("actions", "pick-light", "execute", json!({"parameters":{}}));
+    send(&mut sock, inv.clone()).await?;
+    let call = recv(&mut sock, t).await.unwrap_or_default();
+    send(
+        &mut sock,
+        json!({"type":"host.result","id":id(),"correlationId":call["id"],
+               "payload":{"data":{"opened":false}}}),
+    )
+    .await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "a modal that did not open does not hold the execute",
+        call["payload"]["arguments"].get("originClientId").is_none()
+            && res["correlationId"] == inv["id"]
+            && res["payload"]["data"].is_object(),
         &res,
     );
 

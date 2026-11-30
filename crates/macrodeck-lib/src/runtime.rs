@@ -24,6 +24,7 @@ use crate::capability::events::registry::EventRegistry;
 use crate::capability::icon::PluginIcon;
 use crate::capability::layouts::registry::LayoutRegistry;
 use crate::capability::setup::registry::SetupRegistry;
+use crate::capability::ui::registry::UiRegistry;
 use crate::capability::variables::registry::VariableRegistry;
 use crate::context::{MdContextExt, MdPlatform};
 use crate::health::{self, Info, SessionStatus};
@@ -119,6 +120,9 @@ pub(crate) fn run(plugin: Plugin, cfg: LaunchConfig) -> anyhow::Result<()> {
     if let Some(provider) = plugin.devices {
         let devices = DeviceRegistry::new(client.clone(), provider, name.clone());
         capabilities.push(Arc::new(devices));
+    }
+    if let Some(provider) = plugin.ui {
+        capabilities.push(Arc::new(UiRegistry::new(client.clone(), provider)));
     }
     if offers_layouts {
         capabilities.push(Arc::new(LayoutRegistry::new(client.clone(), name.clone())));

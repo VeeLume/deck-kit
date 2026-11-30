@@ -72,6 +72,7 @@ impl ExecuteArgs {
                 client,
                 execute_id.to_string(),
                 self.origin_client_id.clone(),
+                cancel.clone(),
             ),
             parameters: self.parameters,
             origin_client_id: self.origin_client_id,

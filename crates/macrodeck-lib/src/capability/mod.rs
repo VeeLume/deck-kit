@@ -11,6 +11,7 @@ pub(crate) mod events;
 pub(crate) mod icon;
 pub(crate) mod layouts;
 pub(crate) mod setup;
+pub(crate) mod ui;
 pub(crate) mod variables;
 
 use deck_core::Context;

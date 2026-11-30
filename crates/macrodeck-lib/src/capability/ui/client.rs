@@ -1,0 +1,285 @@
+// capability/ui/client.rs — the `ui` kind's host calls: trees, patches and faults
+// (`ui/snapshot`, `ui/patch`, `ui/fault`), what an event's origin does
+// (`ui/origin.*`), and opening a dialog from an action (`action-interactions/show-modal`).
+
+use deck_core::Context;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use super::Modal;
+use super::ModalOutcome;
+use crate::capability::actions::CancelToken;
+use crate::md_protocol::wire::ProtocolError;
+use crate::md_protocol::{MdClient, host_ops};
+
+impl MdClient {
+    /// Send a session's whole tree again, at a new revision, because what it shows changed
+    /// outside an event (an adapter learnt something). `false` when no such session is
+    /// open. Does not wait for the host.
+    pub fn rebuild_ui(&self, cx: &Context, session_id: &str) -> bool {
+        match self.ui_hub().session(session_id) {
+            Some(session) => session.rebuild(cx),
+            None => false,
+        }
+    }
+
+    pub(crate) fn ui_snapshot(&self, session_id: &str, tree: Value) -> Result<(), ProtocolError> {
+        let args = SnapshotArguments { session_id, tree };
+        self.invoke_op(host_ops::UI_SNAPSHOT, Some(args))
+            .map(|_| ())
+    }
+
+    pub(crate) fn ui_patch(&self, session_id: &str, patch: Value) -> Result<(), ProtocolError> {
+        let args = PatchArguments { session_id, patch };
+        self.invoke_op(host_ops::UI_PATCH, Some(args)).map(|_| ())
+    }
+
+    pub(crate) fn ui_fault(
+        &self,
+        session_id: &str,
+        code: &str,
+        message: &str,
+    ) -> Result<(), ProtocolError> {
+        let args = FaultArguments {
+            session_id,
+            code,
+            message: Some(message),
+        };
+        self.invoke_op(host_ops::UI_FAULT, Some(args)).map(|_| ())
+    }
+
+    pub(crate) fn ui_report_failure(
+        &self,
+        session_id: &str,
+        client_id: &str,
+        message: &str,
+    ) -> Result<bool, ProtocolError> {
+        let args = ReportFailureArguments {
+            session_id,
+            client_id,
+            event_name: None,
+            message,
+        };
+        let data = self.invoke_op(host_ops::UI_ORIGIN_REPORT_FAILURE, Some(args))?;
+        Ok(read::<DeliveredResult>(data).delivered)
+    }
+
+    pub(crate) fn ui_open_url(
+        &self,
+        session_id: &str,
+        client_id: &str,
+        url: &str,
+    ) -> Result<bool, ProtocolError> {
+        let args = OpenUrlArguments {
+            session_id,
+            client_id,
+            url,
+        };
+        let data = self.invoke_op(host_ops::UI_ORIGIN_OPEN_URL, Some(args))?;
+        Ok(read::<DeliveredResult>(data).delivered)
+    }
+
+    /// `ui/origin.show-modal`. The modal id when it opened.
+    pub(crate) fn ui_origin_show_modal(
+        &self,
+        session_id: &str,
+        client_id: &str,
+        modal: &Modal,
+        await_result: bool,
+    ) -> Result<Option<String>, ProtocolError> {
+        let args = OriginShowModalArguments {
+            session_id,
+            client_id,
+            modal: ModalArguments::of(modal, await_result),
+        };
+        let data = self.invoke_op(host_ops::UI_ORIGIN_SHOW_MODAL, Some(args))?;
+        Ok(read::<ShowModalResult>(data).modal_id())
+    }
+
+    /// `action-interactions/show-modal`, for the execute `execute_id` names. The modal id
+    /// when it opened.
+    pub(crate) fn action_show_modal(
+        &self,
+        execute_id: &str,
+        origin_client_id: Option<&str>,
+        modal: &Modal,
+        await_result: bool,
+    ) -> Result<Option<String>, ProtocolError> {
+        let args = ActionShowModalArguments {
+            execute_correlation_id: execute_id,
+            origin_client_id,
+            modal: ModalArguments::of(modal, await_result),
+        };
+        let data = self.invoke_op(host_ops::ACTION_SHOW_MODAL, Some(args))?;
+        Ok(read::<ShowModalResult>(data).modal_id())
+    }
+
+    /// Block until the modal ends or `cancel` is set.
+    pub(crate) fn await_modal(&self, modal_id: &str, cancel: &CancelToken) -> ModalOutcome {
+        self.ui_hub().await_modal(modal_id, cancel)
+    }
+}
+
+/// A result's fields, or their defaults when the host sent none (an older host).
+fn read<T: for<'de> Deserialize<'de> + Default>(data: Value) -> T {
+    serde_json::from_value(data).unwrap_or_default()
+}
+
+/// `UiSnapshotArguments`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SnapshotArguments<'a> {
+    pub session_id: &'a str,
+    pub tree: Value,
+}
+
+/// `UiPatchArguments`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PatchArguments<'a> {
+    pub session_id: &'a str,
+    pub patch: Value,
+}
+
+/// `UiFaultArguments`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FaultArguments<'a> {
+    pub session_id: &'a str,
+    pub code: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<&'a str>,
+}
+
+/// `UiOriginReportFailureArguments`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReportFailureArguments<'a> {
+    pub session_id: &'a str,
+    pub client_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_name: Option<&'a str>,
+    /// A localized text: a plain string is one.
+    pub message: &'a str,
+}
+
+/// `UiOriginOpenUrlArguments`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OpenUrlArguments<'a> {
+    pub session_id: &'a str,
+    pub client_id: &'a str,
+    pub url: &'a str,
+}
+
+/// What both ways of opening a modal carry.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ModalArguments<'a> {
+    pub view_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<&'a str>,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub data: &'a Map<String, Value>,
+    pub await_result: bool,
+}
+
+impl<'a> ModalArguments<'a> {
+    fn of(modal: &'a Modal, await_result: bool) -> Self {
+        Self {
+            view_id: &modal.view_id,
+            title: modal.title.as_deref(),
+            data: &modal.data,
+            await_result,
+        }
+    }
+}
+
+/// `UiOriginShowModalArguments`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OriginShowModalArguments<'a> {
+    pub session_id: &'a str,
+    pub client_id: &'a str,
+    #[serde(flatten)]
+    pub modal: ModalArguments<'a>,
+}
+
+/// `ActionInteractionsShowModalArguments`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ActionShowModalArguments<'a> {
+    /// The host opens the modal only while this names a live execute of this plugin.
+    pub execute_correlation_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_client_id: Option<&'a str>,
+    #[serde(flatten)]
+    pub modal: ModalArguments<'a>,
+}
+
+/// `ActionInteractionsShowModalResult`, `UiOriginShowModalResult`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct ShowModalResult {
+    pub opened: bool,
+    pub modal_id: String,
+}
+
+impl ShowModalResult {
+    fn modal_id(self) -> Option<String> {
+        (self.opened && !self.modal_id.is_empty()).then_some(self.modal_id)
+    }
+}
+
+/// `UiOriginReportFailureResult`, `UiOriginOpenUrlResult`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct DeliveredResult {
+    pub delivered: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn modal_arguments_are_flat() {
+        let modal = Modal::new("pick")
+            .title("Pick one")
+            .data("deviceId", "dev-7");
+        let args = ActionShowModalArguments {
+            execute_correlation_id: "exec-1",
+            origin_client_id: Some("c1"),
+            modal: ModalArguments::of(&modal, true),
+        };
+        assert_eq!(
+            serde_json::to_value(args).unwrap(),
+            json!({ "executeCorrelationId": "exec-1", "originClientId": "c1", "viewId": "pick",
+                    "title": "Pick one", "data": { "deviceId": "dev-7" }, "awaitResult": true })
+        );
+        let bare = Modal::new("pick");
+        let args = OriginShowModalArguments {
+            session_id: "s",
+            client_id: "c",
+            modal: ModalArguments::of(&bare, false),
+        };
+        assert_eq!(
+            serde_json::to_value(args).unwrap(),
+            json!({ "sessionId": "s", "clientId": "c", "viewId": "pick", "awaitResult": false })
+        );
+    }
+
+    #[test]
+    fn a_modal_that_did_not_open_has_no_id() {
+        assert_eq!(
+            read::<ShowModalResult>(json!({ "opened": false })).modal_id(),
+            None
+        );
+        assert_eq!(read::<ShowModalResult>(Value::Null).modal_id(), None);
+        assert_eq!(
+            read::<ShowModalResult>(json!({ "opened": true, "modalId": "m" })).modal_id(),
+            Some("m".into())
+        );
+    }
+}

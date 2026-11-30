@@ -46,6 +46,13 @@ pub(crate) mod host_ops {
     pub(crate) const REQUEST_ITEM_PICKER: HostOp = op("action-interactions", "request-item-picker");
     pub(crate) const REQUEST_DEVICE_PICKER: HostOp =
         op("action-interactions", "request-device-picker");
+    pub(crate) const ACTION_SHOW_MODAL: HostOp = op("action-interactions", "show-modal");
+    pub(crate) const UI_SNAPSHOT: HostOp = op("ui", "snapshot");
+    pub(crate) const UI_PATCH: HostOp = op("ui", "patch");
+    pub(crate) const UI_FAULT: HostOp = op("ui", "fault");
+    pub(crate) const UI_ORIGIN_REPORT_FAILURE: HostOp = op("ui", "origin.report-failure");
+    pub(crate) const UI_ORIGIN_SHOW_MODAL: HostOp = op("ui", "origin.show-modal");
+    pub(crate) const UI_ORIGIN_OPEN_URL: HostOp = op("ui", "origin.open-url");
     pub(crate) const CONFIG_ENTRIES: HostOp = op(super::host_apis::CONFIG, "entries");
     pub(crate) const CONFIG_GET_STRING: HostOp = op(super::host_apis::CONFIG, "get-string");
     pub(crate) const CONFIG_GET_SECRET: HostOp = op(super::host_apis::CONFIG, "get-secret");
@@ -71,6 +78,13 @@ pub(crate) mod host_ops {
         DESKTOP_NOTIFICATIONS_SHOW,
         REQUEST_ITEM_PICKER,
         REQUEST_DEVICE_PICKER,
+        ACTION_SHOW_MODAL,
+        UI_SNAPSHOT,
+        UI_PATCH,
+        UI_FAULT,
+        UI_ORIGIN_REPORT_FAILURE,
+        UI_ORIGIN_SHOW_MODAL,
+        UI_ORIGIN_OPEN_URL,
         CONFIG_ENTRIES,
         CONFIG_GET_STRING,
         CONFIG_GET_SECRET,

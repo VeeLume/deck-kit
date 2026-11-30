@@ -6,7 +6,8 @@
 //!
 //! **Macro Deck only** (this file): actions the host asks (`definition`, `execute`,
 //! `options`, `state`, `icon`) with forms declared through `Param` and `ActionParams`, one
-//! that asks the pressing client to pick something, variables (one of them writable), an
+//! that asks the pressing client to pick something, one that asks in a dialog the plugin
+//! serves itself (the `ui` kind), variables (one of them writable), an
 //! event raised when a light is toggled, a setup flow whose stored entry a hook reads, logs
 //! forwarded to the host, and a device: a pad without hardware, with a layout that asks for
 //! key images. `examples/bundle/` holds its manifest and icon.
@@ -143,6 +144,100 @@ impl Action for PickTrack {
             Ok(()) => ActionResult::Success,
             Err(e) => ActionResult::failed_with(ActionError::Unavailable, e.message),
         }
+    }
+}
+
+// ---- a dialog: asking the person in a view of the plugin's own ---------------
+
+/// The dialog `PickLight` opens; `LightPicker` builds it.
+const LIGHT_PICKER: &str = "light-picker";
+
+/// Asks the client that pressed which light it means, in one of the plugin's dialogs.
+#[derive(Default)]
+pub struct PickLight;
+
+impl ActionStatic for PickLight {
+    const ID: &'static str = "pick-light";
+}
+
+impl Action for PickLight {
+    fn id(&self) -> &str {
+        Self::ID
+    }
+
+    fn definition(&self) -> ActionDefinition {
+        ActionDefinition::new("Pick a light").description("Asks which light you mean")
+    }
+
+    fn execute(&self, cx: &Context, req: &ExecuteRequest) -> ActionResult {
+        let modal = Modal::new(LIGHT_PICKER)
+            .title("Which light?")
+            .data("asked", "pick-light");
+        // Blocks this execute until the person answers; its deadline bounds the wait.
+        match req.interactions.show_modal_and_wait(&modal) {
+            Ok(ModalOutcome::Completed(answer)) => {
+                let light = answer.as_str().unwrap_or_default();
+                let label = KNOWN_LIGHTS
+                    .iter()
+                    .find(|(id, _)| *id == light)
+                    .map_or(light, |(_, label)| label);
+                cx.md()
+                    .notify("Light", format!("You picked {label}"))
+                    .into()
+            }
+            // Dismissed, or nobody to ask (a run without a client): nothing to do.
+            Ok(_) => ActionResult::Success,
+            Err(e) => ActionResult::failed_with(ActionError::Unavailable, e.message),
+        }
+    }
+}
+
+/// Serves the plugin's dialogs.
+struct LightPicker;
+
+impl UiProvider for LightPicker {
+    fn open(&self, _cx: &Context, surface: &UiSurface) -> Option<Box<dyn UiView>> {
+        // Decline a dialog this plugin does not have rather than guess.
+        (surface.view_id() == Some(LIGHT_PICKER))
+            .then(|| Box::new(LightPickerView { hinted: false }) as Box<dyn UiView>)
+    }
+}
+
+struct LightPickerView {
+    hinted: bool,
+}
+
+impl LightPickerView {
+    fn hint(&self) -> &'static str {
+        if self.hinted {
+            "Add lights in the bridge setup."
+        } else {
+            "Not listed?"
+        }
+    }
+}
+
+impl UiView for LightPickerView {
+    fn tree(&mut self, cx: &Context) -> UiNode {
+        let lights = cx.try_ext::<Lights>();
+        // The default-styled nodes: one choice per light, which settles the dialog with the
+        // light's id, and a quiet pressable line under them.
+        let rows = KNOWN_LIGHTS.iter().map(|(id, label)| {
+            let on = lights.as_ref().is_some_and(|l| l.is_on(id));
+            UiNode::choice(*id, *label).detail(if on { "On" } else { "Off" })
+        });
+        UiNode::dialog("picker")
+            .child(UiNode::choices("lights").children(rows))
+            .child(UiNode::link("hint", self.hint()))
+    }
+
+    fn event(&mut self, _cx: &Context, event: &UiEvent, _origin: &UiOrigin) -> UiUpdate {
+        // Only the hint reacts here: a light's press settles the dialog on the client.
+        if event.node_id != "picker.hint" || self.hinted {
+            return UiUpdate::None;
+        }
+        self.hinted = true;
+        UiUpdate::Patch(vec![PatchOp::set("picker.hint.text", "text", self.hint())])
     }
 }
 
@@ -560,6 +655,8 @@ fn main() -> anyhow::Result<()> {
         .add_action(Wait)
         .add_action(ToggleLight)
         .add_action(PickTrack)
+        .add_action(PickLight)
+        .ui_provider(LightPicker)
         .add_action(PressPadKey)
         .add_layout(pad_layout())
         .device_provider(PadProvider)
