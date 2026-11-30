@@ -16,6 +16,7 @@ pub(crate) mod client;
 pub(crate) mod hub;
 pub(crate) mod ops;
 pub(crate) mod registry;
+pub mod style;
 mod tree;
 
 pub use tree::{Direction, Length, PatchOp, TextRole, TextWeight, UiNode};

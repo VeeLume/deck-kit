@@ -819,7 +819,17 @@ Hardware that cannot take finished pictures leaves `key_images` out and draws `s
 
 ### Dialogs
 
-An action can ask the person who pressed in a dialog of the plugin's own: Macro Deck draws the frame and the title, the plugin serves the content as a tree of nodes (`ui.stack`, `ui.list`, `ui.button`, `ui.text`, any other type through `UiNode::new(type, key)` and `.prop(..)`).
+An action can ask the person who pressed in a dialog of the plugin's own: Macro Deck draws the frame and the title, the plugin serves the content as a tree of nodes. Build it from the default-styled nodes, which look right in a dialog and follow the light and dark theme:
+
+| Node | What it is |
+|------|-----------|
+| `UiNode::dialog(key)` | the root: its parts one under the other, spaced |
+| `UiNode::heading(key, text)` / `body(..)` / `caption(..)` | semibold heading, wrapping paragraph, grey detail |
+| `UiNode::choices(key)` | a scrolling list of choices |
+| `UiNode::choice(key, title)` + `.detail(text)` | a padded row with a quiet face; pressing it settles the dialog with `key` |
+| `UiNode::link(key, text)` | pressable grey text without a face; its press reaches `event` |
+
+They are ordinary nodes, so any setter still changes them; `ui_style` holds their sizes and the choice face (a translucent grey, since a button's face must be a literal colour and an omitted one is the accent). Below them are the plain `stack`, `list`, `button`, `text` and, for any other component, `UiNode::new(type, key)` with `.prop(..)`. Text takes theme roles (`TextRole::Secondary`); send a literal colour only where the colour is data.
 
 ```rust
 const PICKER: &str = "light-picker";
@@ -847,11 +857,12 @@ struct Picker;
 
 impl UiView for Picker {
     fn tree(&mut self, _cx: &Context) -> UiNode {
-        UiNode::list("lights").gap(Length::basis(0.015)).children(
-            [("kitchen", "Kitchen"), ("desk", "Desk lamp")].map(|(id, label)| {
-                UiNode::button(id).answer(id).child(UiNode::text("name", label).size(Length::basis(0.05)))
-            }),
-        )
+        UiNode::dialog("picker")
+            .child(UiNode::choices("lights").children([
+                UiNode::choice("kitchen", "Kitchen").detail("Off"),
+                UiNode::choice("desk", "Desk lamp").detail("On"),
+            ]))
+            .child(UiNode::link("hint", "Not listed?"))
     }
 }
 
@@ -861,7 +872,7 @@ Plugin::new().add_action(PickLight).ui_provider(Dialogs)
 | `UiView` method | When |
 |--------|------|
 | `tree` | a client attaches, the host resynchronises, or the view asked for `UiUpdate::Rebuild` |
-| `event` | a client acted on a node that declared the event with `.on("press")` (not a press on an `answer` node); returns `UiUpdate::None`, `Rebuild` or `Patch(vec![PatchOp::set("lights.hint", "text", "…")])` |
+| `event` | a client acted on a node that declared the event with `.on("press")` (not a press on an `answer` node); returns `UiUpdate::None`, `Rebuild` or `Patch(vec![PatchOp::set("picker.hint.text", "text", "…")])` |
 | `closed` | the host ended the session (answered, dismissed, client gone) or the connection dropped |
 
 `Modal::new(view_id).title(..).data(key, value)`: the data reaches `open` as `surface.data()`, next to `culture()` and `hour_cycle()`. `show_modal` (without waiting) returns whether it opened. From a view's event, `origin.show_modal(..)`, `origin.report_failure(msg)` and `origin.open_url(url)` act on the client that pressed. Lengths are fractions of the dialog's basis (`Length::basis(0.05)`); a tree taller than the dialog scrolls.

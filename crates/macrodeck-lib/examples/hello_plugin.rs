@@ -218,26 +218,17 @@ impl LightPickerView {
 }
 
 impl UiView for LightPickerView {
-    fn tree(&mut self, _cx: &Context) -> UiNode {
-        // One row per light; pressing one settles the dialog with the light's id.
+    fn tree(&mut self, cx: &Context) -> UiNode {
+        let lights = cx.try_ext::<Lights>();
+        // The default-styled nodes: one choice per light, which settles the dialog with the
+        // light's id, and a quiet pressable line under them.
         let rows = KNOWN_LIGHTS.iter().map(|(id, label)| {
-            UiNode::button(*id)
-                .answer(*id)
-                .child(UiNode::text("name", *label).size(Length::basis(0.05)))
+            let on = lights.as_ref().is_some_and(|l| l.is_on(id));
+            UiNode::choice(*id, *label).detail(if on { "On" } else { "Off" })
         });
-        UiNode::stack("picker")
-            .gap(Length::basis(0.03))
-            .padding(Length::basis(0.04))
-            .child(
-                UiNode::list("lights")
-                    .gap(Length::basis(0.015))
-                    .children(rows),
-            )
-            .child(
-                UiNode::button("hint")
-                    .on("press")
-                    .child(UiNode::text("text", self.hint())),
-            )
+        UiNode::dialog("picker")
+            .child(UiNode::choices("lights").children(rows))
+            .child(UiNode::link("hint", self.hint()))
     }
 
     fn event(&mut self, _cx: &Context, event: &UiEvent, _origin: &UiOrigin) -> UiUpdate {

@@ -158,6 +158,12 @@ impl UiNode {
         self.prop("wrap", true)
     }
 
+    /// Turn off the legibility shadow a reader draws behind text on a button (meant for
+    /// text over a deck tile's artwork; on a plain face it only blurs the text).
+    pub fn no_shadow(self) -> Self {
+        self.prop("shadow", false)
+    }
+
     // ---- reading ------------------------------------------------------------
 
     pub fn key(&self) -> &str {
@@ -248,7 +254,7 @@ pub struct Length {
 
 impl Length {
     /// `fraction` × the basis.
-    pub fn basis(fraction: f64) -> Self {
+    pub const fn basis(fraction: f64) -> Self {
         Self {
             basis: fraction,
             max_of_cross: None,
@@ -256,7 +262,7 @@ impl Length {
     }
 
     /// `fraction` × the basis, but at most `max` × the containing stack's cross extent.
-    pub fn basis_capped_by_cross(fraction: f64, max: f64) -> Self {
+    pub const fn basis_capped_by_cross(fraction: f64, max: f64) -> Self {
         Self {
             basis: fraction,
             max_of_cross: Some(max),

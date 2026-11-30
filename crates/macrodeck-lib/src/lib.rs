@@ -53,6 +53,8 @@ pub use crate::capability::setup::{
     ConfigEntry, FlowContext, FlowInput, FlowResult, FlowStep, FlowValue, SetupFlow,
     SetupFlowProvider,
 };
+/// The sizes and colours of the default-styled nodes (`UiNode::choice`, `::heading`, …).
+pub use crate::capability::ui::style as ui_style;
 pub use crate::capability::ui::{
     Direction, Length, Modal, ModalOutcome, PatchOp, TextRole, TextWeight, UiEvent, UiNode,
     UiOrigin, UiProvider, UiSurface, UiSurfaceKind, UiUpdate, UiView, session_modes, surface_kinds,
@@ -91,8 +93,8 @@ pub mod prelude {
         SetupFlowProvider,
     };
     pub use crate::capability::ui::{
-        Length, Modal, ModalOutcome, PatchOp, UiEvent, UiNode, UiOrigin, UiProvider, UiSurface,
-        UiUpdate, UiView,
+        Direction, Length, Modal, ModalOutcome, PatchOp, TextRole, TextWeight, UiEvent, UiNode,
+        UiOrigin, UiProvider, UiSurface, UiUpdate, UiView,
     };
     pub use crate::capability::variables::{
         VariableDefinition, VariableProvider, VariableReading, VariableType, VariableValue,
