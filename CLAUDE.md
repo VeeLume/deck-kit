@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) and other coding age
 **deck-kit** is a Rust workspace for building deck-controller plugins. It holds a platform-neutral core and one framework crate per host application:
 
 - **`streamdeck-lib`** — Elgato Stream Deck plugins over the Stream Deck WebSocket API. A plugin runs as a **child process of the Stream Deck application** on **Windows**, communicating over a local WebSocket.
-- **`macrodeck-lib`** — Macro Deck 3 plugins over the out-of-process `macrodeck.plugin.v1` protocol (HTTP bootstrap + WebSocket). Built on `deck-core` like `streamdeck-lib`; `actions`, `variables` and `events` kinds, setup flows (`config-flow`) with their stored config, the plugin icon (`icons`), hardware devices and their layouts (`device-provider`, `layout-provider`), logs forwarded to the host; passes the official `macrodeck-plugin test` conformance suite.
+- **`macrodeck-lib`** — Macro Deck 3 plugins over the out-of-process `macrodeck.plugin.v1` protocol (HTTP bootstrap + WebSocket). Built on `deck-core` like `streamdeck-lib`; `actions`, `variables` and `events` kinds, setup flows (`config-flow`) with their stored config, the plugin icon (`icons`), hardware devices and their layouts (`device-provider`, `layout-provider`), dialogs an action opens (`ui`), logs forwarded to the host; passes the official `macrodeck-plugin test` conformance suite.
 
 This file documents two things:
 
@@ -25,7 +25,7 @@ This file documents two things:
 | `crates/deck-input` | Keyboard/mouse simulation (`InputCombo`, `Key`, `Modifiers`, parser, Windows executor) + `InputAdapter` / `InputBusExt`. `build.rs` generates the `Key` enum (scan codes). | `deck-core` |
 | `crates/streamdeck-lib` | Stream Deck protocol (`SdClient`, `incoming`/`outgoing`), per-key `Action` trait + `ActionFactory`, action manager, threaded runtime, launch args, PI datasource helpers, `GlobalSettings`, hooks. Example: `hello_streamdeck` (the Stream Deck half). | `deck-core`, `deck-input`, `streamdeck-views-macros` |
 | `crates/streamdeck-views-macros` | Proc macros (`simple_action_factory!`, `#[view]` for protocol enums) | — |
-| `crates/macrodeck-lib` | Macro Deck 3: `Action` trait (`actions` kind: execute, dynamic options, button state, button icon), `VariableProvider` (`variables` kind), `EventProvider` (`events` kind), `SetupFlow` (`config-flow` kind) + config entries, the manifest icon (`icons` kind), `DeviceProvider` + `Device` (`device-provider` kind: sessions, surfaces, key images, presses), `Layout` (`layout-provider` kind), log forwarding (`init`, `host_log_layer`), `Plugin` builder, `MdClient` (`host.invoke`), `MdContextExt`, hooks, runtime thread + threaded session (bootstrap, WebSocket, reconnect/resume, health routes, host-process watch). No async runtime. Examples: `hello_plugin` (the Macro Deck half) + scripted `mock_host`. | `deck-core`, `deck-input`, `macrodeck-macros` |
+| `crates/macrodeck-lib` | Macro Deck 3: `Action` trait (`actions` kind: execute, dynamic options, button state, button icon), `VariableProvider` (`variables` kind), `EventProvider` (`events` kind), `SetupFlow` (`config-flow` kind) + config entries, the manifest icon (`icons` kind), `DeviceProvider` + `Device` (`device-provider` kind: sessions, surfaces, key images, presses), `Layout` (`layout-provider` kind), `UiProvider` + `UiView` (`ui` kind: dialog sessions, trees and patches, modals with their answers), log forwarding (`init`, `host_log_layer`), `Plugin` builder, `MdClient` (`host.invoke`), `MdContextExt`, hooks, runtime thread + threaded session (bootstrap, WebSocket, reconnect/resume, health routes, host-process watch). No async runtime. Examples: `hello_plugin` (the Macro Deck half) + scripted `mock_host`. | `deck-core`, `deck-input`, `macrodeck-macros` |
 | `crates/macrodeck-macros` | Proc macro `#[derive(ActionParams)]` (declare a Macro Deck action's form from its settings struct) | — |
 | `examples/hello-shared` | The shared half of the hello example: topic + adapter, extensions, typed settings. Depends on `deck-core` only, so the compiler keeps it platform-neutral; both hello examples use it (dev-dependency). Not published. | `deck-core` |
 
@@ -68,7 +68,7 @@ Same shape as `streamdeck-lib`, so the two read alike:
 
 | streamdeck-lib | macrodeck-lib | Notes |
 |---|---|---|
-| `Plugin` | `Plugin` (+ `.identity(name, version)`, `.add_variables(provider)`, `.add_events(provider)`, `.setup_flow(provider)`, `.add_layout(layout)`, `.device_provider(provider)`) | same builder methods: `add_action`, `add_adapter`, `add_extension`, `set_hooks` |
+| `Plugin` | `Plugin` (+ `.identity(name, version)`, `.add_variables(provider)`, `.add_events(provider)`, `.setup_flow(provider)`, `.add_layout(layout)`, `.device_provider(provider)`, `.ui_provider(provider)`) | same builder methods: `add_action`, `add_adapter`, `add_extension`, `set_hooks` |
 | `Action` (per-key instance, `&mut self`) | `Action` (one shared object per type, `&self`, `Send + Sync`) | no per-key instances on Macro Deck: `definition()` + `execute(cx, req) -> ActionResult` |
 | `action_manager` | `capability/actions/` (`registry`, `ops`) | the `actions` capability: declare, describe, execute, options, state, icon; topic fan-out. `ops` holds the typed operation enum `ActionOp` and the result DTOs |
 | `SdClient`, `sd_protocol::{incoming, outgoing}` | `MdClient` (`md_protocol/`), `md_protocol::wire` | `md_protocol/mod.rs` is the generic client (`invoke`, requests, the outbound queue); `catalog.rs` the protocol names it uses (host operations, host APIs, asset kinds); `assets.rs` (uploads over `asset.*`, and receiving what the host sends over `host.asset.*`) and `notifications.rs` helpers that belong to no kind. `wire`: `Envelope<M>` around `PluginMessage` (sent) / `HostMessage` (received), serde-tagged by `type`, payloads named after the spec's schemas. `MdClient::invoke(api, op, args)` covers every host API; typed helpers on top (`notify`, `desktop_notification`, `publish_event`, `config_entries` / `config_string` / `config_secret` / `set_config_*`) |
@@ -84,6 +84,7 @@ Same shape as `streamdeck-lib`, so the two read alike:
 | — | `capability/icon.rs` | the `icons` capability at local id `icon`: the manifest's icon, described and uploaded as an `icon` asset on every connect |
 | — (the plugin *is* on the device) | `capability/layouts/` | the `layout-provider` capability at local id `provider`: `describe`, `layouts` answer the catalogue the runtime keeps (`catalog.rs`); registering goes out through the `layouts` host API |
 | — | `capability/devices/` | the `device-provider` capability at local id `provider`, versions 1 to 3: `describe`, `devices` answer the devices the runtime keeps; `session.open` / `session.surface` / `session.key-images` / `session.close` drive the sessions in `hub.rs` and reach the plugin's `DeviceProvider`; registration, presence, interactions, icons and key-image fetches go out through the `devices` host API |
+| — | `capability/ui/` | the `ui` capability at local id `provider`, version 1, UI model 3 to 4: `describe` answers the provider's surfaces (dialogs by default); `session.open` / `session.snapshot` / `session.event` / `session.flush` / `session.close` drive the sessions in `hub.rs` (one lock and one ordered sender thread per session) and reach the plugin's `UiView`; `modal.result` wakes the opener. Trees (`tree.rs`), patches and faults go out through the `ui` host API, a modal through `action-interactions/show-modal` or `ui/origin.show-modal` |
 | `deck_core::init` (log file) | `host_log` (`init`, `init_with`, `host_log_layer`) | the log file plus a `tracing` layer that forwards to the host as `log.publish` batches |
 | — | `capability/mod.rs` (internal) | the trait one capability kind implements and `parse_op`; the session dispatches by `kind` and knows nothing else about it |
 
@@ -109,7 +110,10 @@ Same shape as `streamdeck-lib`, so the two read alike:
 - `state`, `icon` and `options` are polled or called while the user edits, with half-filled parameters. Answer from state the plugin already holds (an extension an adapter keeps current); never connect or do I/O there, and treat a missing value as "nothing to report" (`None`), not an error.
 - `execute` returns a claim. `ActionResult::Success` / `expecting(id)` mean it happened; `accepted(msg)` means taken but unconfirmable (never a stand-in for success); `failed_with(ActionError::NotConnected, msg)` (or `failed(msg)`, a `ProviderError`) did not happen and reaches the host as the invocation's error, with the message shown to the user as-is (cut to `maxErrorMessageLength`).
 - Declare `ActionDefinition::risk(RiskCategory::..)` for an action that runs code or programs, simulates input, reaches an address from its parameters, touches files or power: Macro Deck asks before an AI client runs it. `.role(..)` only for an SDK `ActionRoles` job. Poll intervals do not cross the protocol; the host picks them.
-- Pickers (`req.interactions.request_item_picker` / `request_device_picker`) only work while the execute runs: call them from `execute` before returning (they block until the host took the request). Modals (`show-modal`) are not supported yet: they need the `ui` capability kind.
+- Pickers (`req.interactions.request_item_picker` / `request_device_picker`) only work while the execute runs: call them from `execute` before returning (they block until the host took the request). The same holds for a modal: `req.interactions.show_modal(&Modal::new(view_id))` or `show_modal_and_wait(..)` from `execute`.
+- A modal is one of the plugin's own views: `Plugin::ui_provider(..)` serves it, `UiProvider::open` builds a `UiView` for the `view_id` (decline one it does not serve with `None`). `show_modal_and_wait` blocks the execute until the person answers, and the execute's deadline (`req.cancel`) bounds the wait, as in the .NET SDK. Everything but an answer is `ModalOutcome::Cancelled`; `NotShown` when there was nobody to ask (a run without a client), which is not a failure. A pressed node with `.answer(id)` settles the dialog on the client, so the view never sees that press.
+- A `UiView`'s methods never overlap; `event` runs while the session is held, so never wait on a modal or call slow I/O there: hand it to a thread with the `UiOrigin` (it is `Clone + Send`). Return `UiUpdate::Patch(..)` (nodes named by composed id: `parent.child`) or `Rebuild`; `tree()` must describe the state every sent patch reached. A panic faults the session. `cx.md().rebuild_ui(cx, session_id)` resends a tree when data changed outside an event. Keys are stable identifiers, never indexes.
+- UI sessions are never resumed: a lost connection closes them (`closed`) and cancels every modal being waited on. Only `dialog` surfaces have been tried; widgets, configuration views, pages and UI resources are not implemented.
 - The session honours backpressure and the advertised limits for you: frames other than results and host calls wait while the host has sent `flow.pause`, the plugin pauses the host past `queueHighWatermark` pending invocations, and sizes and timeouts come from the session response (`cx.md().limits()`). An `idempotencyKey` on an invocation is answered from the per-session cache; `cx.md().invoke_idempotent(.., key)` sends one.
 - A plugin cannot push a button's state or icon: the host polls. To shorten the lag, return `ActionResult::expecting(state_id)` from `execute`, and call `cx.md().state_changed(local_id)` / `cx.md().invalidate_icon(local_id)` when the underlying data changes (both are per action type, not per button).
 - `StartPolicy::OnAppLaunch` adapters do not auto-start (Macro Deck has no monitored-application signal); start them with `bus.adapter(AdapterControl::Start(..))`.
@@ -140,7 +144,7 @@ Same shape as `streamdeck-lib`, so the two read alike:
 ```bash
 cargo test -p macrodeck-lib                                  # unit tests, including the spec drift tests
 cargo build -p macrodeck-lib --examples
-cargo run -p macrodeck-lib --example mock_host -- target/debug/examples/hello_plugin.exe   # scripted host, 82 checks
+cargo run -p macrodeck-lib --example mock_host -- target/debug/examples/hello_plugin.exe   # scripted host, 97 checks
 # official suite (needs `dotnet tool install --global MacroDeck.Plugin.Cli`). The mock host copies
 # examples/bundle/ (manifest.json, icon.svg) next to the exe; against the bare executable:
 macrodeck-plugin test --executable <absolute path to hello_plugin.exe>
@@ -166,7 +170,7 @@ A plugin is built on four pillars:
 
 | Shared (`deck-core`, `deck-input`; same on both) | Stream Deck only | Macro Deck only |
 |---|---|---|
-| Topics, `Bus`/`BusTyped`, adapters, extensions, `cx.bus()`, `cx.try_ext()`, `#[derive(ActionSettings)]` / `Settings` (reading values), input simulation (`InputAdapter`, `InputBusExt`), `init` logging, `ActionStatic` | `Action` per key (`&mut self`), `cx.sd()`, `cx.globals()`, `cx.sdpi()`, property inspector HTML, SD `HookEvent`, `manifest.json` in `.sdPlugin` | `Action` shared (`&self`, `definition`/`execute`/…), `cx.md()`, `Param` / `#[derive(ActionParams)]`, variables, events, setup flows, devices, layouts, MD `HookEvent` |
+| Topics, `Bus`/`BusTyped`, adapters, extensions, `cx.bus()`, `cx.try_ext()`, `#[derive(ActionSettings)]` / `Settings` (reading values), input simulation (`InputAdapter`, `InputBusExt`), `init` logging, `ActionStatic` | `Action` per key (`&mut self`), `cx.sd()`, `cx.globals()`, `cx.sdpi()`, property inspector HTML, SD `HookEvent`, `manifest.json` in `.sdPlugin` | `Action` shared (`&self`, `definition`/`execute`/…), `cx.md()`, `Param` / `#[derive(ActionParams)]`, variables, events, setup flows, devices, layouts, dialogs (`UiProvider`), MD `HookEvent` |
 
 A plugin for both platforms puts the shared column in a crate of its own that depends on `deck-core` (and `deck-input`) at the **same git tag** as the platform crates, so the tree holds one copy; each platform crate holds its actions, forms and `main` and registers the shared adapters and extensions. `examples/hello-shared` with the two hello examples is the reference.
 
@@ -812,6 +816,55 @@ if let Some(session) = cx.md().device_session(serial) {
 | `session_closed` | closed by the host, replaced by a new session, or the connection dropped |
 
 Hardware that cannot take finished pictures leaves `key_images` out and draws `surface_changed` itself: `surface.widgets` carry position, size, `appearance` (label, colours, `icon_id`) and `supported_interactions`; `cx.md().device_icon(&session.id, icon_id, Some(72), known_etag)` fetches an icon. `cx.md().device_interaction(..)` reports anything other than a grid key (the host runs only the four press kinds today; dials and touch are answered `NotSupported`). `crates/macrodeck-lib/examples/hello_plugin.rs` has a pad without hardware that uses all of this.
+
+### Dialogs
+
+An action can ask the person who pressed in a dialog of the plugin's own: Macro Deck draws the frame and the title, the plugin serves the content as a tree of nodes (`ui.stack`, `ui.list`, `ui.button`, `ui.text`, any other type through `UiNode::new(type, key)` and `.prop(..)`).
+
+```rust
+const PICKER: &str = "light-picker";
+
+impl Action for PickLight {
+    // id, definition …
+    fn execute(&self, cx: &Context, req: &ExecuteRequest) -> ActionResult {
+        match req.interactions.show_modal_and_wait(&Modal::new(PICKER).title("Which light?")) {
+            Ok(ModalOutcome::Completed(answer)) => toggle(cx, answer.as_str().unwrap_or_default()),
+            Ok(_) => ActionResult::Success,                    // dismissed, or nobody to ask
+            Err(e) => ActionResult::failed_with(ActionError::Unavailable, e.message),
+        }
+    }
+}
+
+struct Dialogs;
+
+impl UiProvider for Dialogs {
+    fn open(&self, _cx: &Context, surface: &UiSurface) -> Option<Box<dyn UiView>> {
+        (surface.view_id() == Some(PICKER)).then(|| Box::new(Picker) as Box<dyn UiView>)
+    }
+}
+
+struct Picker;
+
+impl UiView for Picker {
+    fn tree(&mut self, _cx: &Context) -> UiNode {
+        UiNode::list("lights").gap(Length::basis(0.015)).children(
+            [("kitchen", "Kitchen"), ("desk", "Desk lamp")].map(|(id, label)| {
+                UiNode::button(id).answer(id).child(UiNode::text("name", label).size(Length::basis(0.05)))
+            }),
+        )
+    }
+}
+
+Plugin::new().add_action(PickLight).ui_provider(Dialogs)
+```
+
+| `UiView` method | When |
+|--------|------|
+| `tree` | a client attaches, the host resynchronises, or the view asked for `UiUpdate::Rebuild` |
+| `event` | a client acted on a node that declared the event with `.on("press")` (not a press on an `answer` node); returns `UiUpdate::None`, `Rebuild` or `Patch(vec![PatchOp::set("lights.hint", "text", "…")])` |
+| `closed` | the host ended the session (answered, dismissed, client gone) or the connection dropped |
+
+`Modal::new(view_id).title(..).data(key, value)`: the data reaches `open` as `surface.data()`, next to `culture()` and `hour_cycle()`. `show_modal` (without waiting) returns whether it opened. From a view's event, `origin.show_modal(..)`, `origin.report_failure(msg)` and `origin.open_url(url)` act on the client that pressed. Lengths are fractions of the dialog's basis (`Length::basis(0.05)`); a tree taller than the dialog scrolls.
 
 ### Plugin icon
 

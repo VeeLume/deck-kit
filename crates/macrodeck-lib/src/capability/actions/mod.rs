@@ -18,6 +18,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::capability::actions::ops::{ActionDescriptor, ChoiceOption, ExecuteResult};
+use crate::capability::ui::{Modal, ModalOutcome};
 use crate::md_protocol::wire::{ProtocolError, to_data};
 use crate::md_protocol::{MdClient, host_ops};
 
@@ -724,18 +725,20 @@ pub enum CatalogItemKind {
     Playlist,
 }
 
-/// Pickers the host shows on the client that pressed (`action-interactions`).
+/// Pickers and dialogs the host shows on the client that pressed (`action-interactions`).
 ///
 /// The host honours a request only while the execution it belongs to is still running, so
-/// call these from [`Action::execute`] before returning. Each call blocks until the host
-/// has taken the request (not until the user picked); the choice reaches the music player
-/// `instance_id` names, not this action. `Ok` does not mean a picker opened: there may be
-/// no client to show it on.
+/// call these from [`Action::execute`] before returning. A picker call blocks until the
+/// host has taken the request (not until the user picked); the choice reaches the music
+/// player `instance_id` names, not this action. `Ok` does not mean a picker opened: there
+/// may be no client to show it on.
 #[derive(Clone)]
 pub struct Interactions {
     client: MdClient,
     execute_id: String,
     origin_client_id: Option<String>,
+    /// The execute's own: a wait on a modal ends with it.
+    cancel: CancelToken,
 }
 
 impl Interactions {
@@ -743,12 +746,46 @@ impl Interactions {
         client: MdClient,
         execute_id: String,
         origin_client_id: Option<String>,
+        cancel: CancelToken,
     ) -> Self {
         Self {
             client,
             execute_id,
             origin_client_id,
+            cancel,
         }
+    }
+
+    /// Open one of the plugin's dialogs ([`UiProvider`](crate::UiProvider)) on the client
+    /// that ran the action, without waiting for an answer. `true` when it opened; `false`
+    /// when there was nobody to show it to.
+    pub fn show_modal(&self, modal: &Modal) -> Result<bool, ProtocolError> {
+        self.client
+            .action_show_modal(
+                &self.execute_id,
+                self.origin_client_id.as_deref(),
+                modal,
+                false,
+            )
+            .map(|id| id.is_some())
+    }
+
+    /// Open one of the plugin's dialogs and wait for the person's answer.
+    ///
+    /// Blocks the execute until the person answers or the dialog goes away. The wait ends
+    /// with the execute's deadline (`req.cancel`), which the host sets for the whole run, so
+    /// a dialog left open that long reads as [`ModalOutcome::Cancelled`].
+    pub fn show_modal_and_wait(&self, modal: &Modal) -> Result<ModalOutcome, ProtocolError> {
+        let opened = self.client.action_show_modal(
+            &self.execute_id,
+            self.origin_client_id.as_deref(),
+            modal,
+            true,
+        )?;
+        Ok(match opened {
+            Some(modal_id) => self.client.await_modal(&modal_id, &self.cancel),
+            None => ModalOutcome::NotShown,
+        })
     }
 
     /// Let the user pick a track or playlist of the music player `instance_id` to play.

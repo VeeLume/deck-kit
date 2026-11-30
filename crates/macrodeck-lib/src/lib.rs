@@ -10,8 +10,9 @@
 //! `variables` ([`VariableProvider`]), `events` ([`EventProvider`]), `config-flow`
 //! ([`SetupFlow`], with the stored entries read through [`MdClient`]), `icons` (the
 //! manifest's icon), `layout-provider` ([`Layout`]) and `device-provider`
-//! ([`DeviceProvider`]: hardware decks, with surfaces, key images and presses). [`init`] also forwards the plugin's `tracing` output to the host's
-//! log. Passes the official `macrodeck-plugin test` conformance suite.
+//! ([`DeviceProvider`]: hardware decks, with surfaces, key images and presses) and `ui`
+//! ([`UiProvider`]: the dialogs an action opens). [`init`] also forwards the plugin's
+//! `tracing` output to the host's log. Passes the official `macrodeck-plugin test` conformance suite.
 
 mod bus;
 mod capability;
@@ -52,6 +53,10 @@ pub use crate::capability::setup::{
     ConfigEntry, FlowContext, FlowInput, FlowResult, FlowStep, FlowValue, SetupFlow,
     SetupFlowProvider,
 };
+pub use crate::capability::ui::{
+    Direction, Length, Modal, ModalOutcome, PatchOp, TextRole, TextWeight, UiEvent, UiNode,
+    UiOrigin, UiProvider, UiSurface, UiSurfaceKind, UiUpdate, UiView, session_modes, surface_kinds,
+};
 pub use crate::capability::variables::{
     VariableDefinition, VariableProvider, VariableReading, VariableType, VariableValue,
     WriteResult, semantic_kind,
@@ -84,6 +89,10 @@ pub mod prelude {
     pub use crate::capability::setup::{
         ConfigEntry, FlowContext, FlowInput, FlowResult, FlowStep, FlowValue, SetupFlow,
         SetupFlowProvider,
+    };
+    pub use crate::capability::ui::{
+        Length, Modal, ModalOutcome, PatchOp, UiEvent, UiNode, UiOrigin, UiProvider, UiSurface,
+        UiUpdate, UiView,
     };
     pub use crate::capability::variables::{
         VariableDefinition, VariableProvider, VariableReading, VariableType, VariableValue,

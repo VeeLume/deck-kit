@@ -8,6 +8,7 @@ use crate::capability::devices::DeviceProvider;
 use crate::capability::events::EventProvider;
 use crate::capability::layouts::Layout;
 use crate::capability::setup::SetupFlowProvider;
+use crate::capability::ui::UiProvider;
 use crate::capability::variables::VariableProvider;
 use crate::hooks::AppHooks;
 
@@ -21,6 +22,7 @@ pub struct Plugin {
     pub(crate) setup: Option<SetupFlowProvider>,
     pub(crate) layouts: Vec<Layout>,
     pub(crate) devices: Option<Arc<dyn DeviceProvider>>,
+    pub(crate) ui: Option<Arc<dyn UiProvider>>,
     pub(crate) adapters: Vec<Arc<dyn Adapter + Send + Sync>>,
     pub(crate) exts: Extensions,
     pub(crate) hooks: AppHooks,
@@ -37,6 +39,7 @@ impl Default for Plugin {
             setup: None,
             layouts: vec![],
             devices: None,
+            ui: None,
             adapters: vec![],
             exts: Extensions::new(),
             hooks: AppHooks::new(),
@@ -116,6 +119,14 @@ impl Plugin {
     /// A plugin has at most one; a later call replaces it.
     pub fn device_provider<P: DeviceProvider>(mut self, provider: P) -> Self {
         self.devices = Some(Arc::new(provider));
+        self
+    }
+
+    /// Serve views Macro Deck renders (the `ui` kind): the dialogs an action opens with
+    /// [`Interactions::show_modal`](crate::Interactions::show_modal). A plugin has at most
+    /// one; a later call replaces it.
+    pub fn ui_provider<P: UiProvider>(mut self, provider: P) -> Self {
+        self.ui = Some(Arc::new(provider));
         self
     }
 
