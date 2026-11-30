@@ -1,22 +1,26 @@
 //! A managed plugin stops itself when the host process that launched it is gone (ADR 0029).
 
 use std::time::Duration;
-use tokio_util::sync::CancellationToken;
 
-pub async fn watch(pid: u32, shutdown: CancellationToken) {
-    let mut tick = tokio::time::interval(Duration::from_secs(2));
-    loop {
-        tokio::select! {
-            _ = shutdown.cancelled() => return,
-            _ = tick.tick() => {
+use crate::actions::CancelToken;
+
+const INTERVAL: Duration = Duration::from_secs(2);
+
+/// Watch `pid` on a thread of its own and set `shutdown` once it is gone.
+pub fn spawn(pid: u32, shutdown: CancelToken) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("macrodeck-host-watch".into())
+        .spawn(move || {
+            // `wait` returns true when the plugin is stopping for another reason.
+            while !shutdown.wait(INTERVAL) {
                 if !alive(pid) {
                     tracing::warn!(pid, "host process is gone, shutting down");
                     shutdown.cancel();
                     return;
                 }
             }
-        }
-    }
+        })
+        .map(|_| ())
 }
 
 #[cfg(windows)]

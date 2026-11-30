@@ -72,8 +72,8 @@
 | Crate | What it is |
 |-------|-----------|
 | `streamdeck-lib` | Framework for Elgato Stream Deck plugins (this README's main subject) |
-| `macrodeck-lib` | Framework for out-of-process Macro Deck 3 plugins, same shape as `streamdeck-lib` (`actions` kind so far) |
-| `deck-core` | Platform-neutral topics, bus, adapters, extensions, `Context`, logging |
+| `macrodeck-lib` | Framework for out-of-process Macro Deck 3 plugins, same shape as `streamdeck-lib` (`actions` kind: execute, dynamic options, button state and icon); plain threads, no async runtime |
+| `deck-core` | Platform-neutral topics, bus, adapters, extensions, `Context`, typed settings, the shared runtime core, logging |
 | `deck-input` | Keyboard/mouse input simulation |
 
 Plugins depend only on the platform crate; `deck-core` and `deck-input` come through its re-exports.

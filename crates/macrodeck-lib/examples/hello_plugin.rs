@@ -1,6 +1,8 @@
 //! Example Macro Deck 3 plugin, laid out like a streamdeck-lib plugin:
-//! actions as structs with `ActionStatic` ids, an extension for shared state, a topic, and an
-//! adapter (a plain `deck-core` adapter that would run unchanged on Stream Deck).
+//! actions as structs with `ActionStatic` ids, an extension for shared state, a topic, an
+//! adapter (a plain `deck-core` adapter that would run unchanged on Stream Deck), an
+//! action with dynamic options, button state and icon, and one that asks the pressing
+//! client to pick something.
 //!
 //! Run it against the scripted mock host:
 //!   cargo run -p macrodeck-lib --example mock_host -- target/debug/examples/hello_plugin.exe
@@ -8,8 +10,10 @@
 use constcat::concat;
 use crossbeam_channel::{bounded, select, tick};
 use macrodeck_lib::prelude::*;
-use std::sync::Arc;
+use serde_json::{Map, Value};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const PLUGIN_ID: &str = "com.example.hello-rust";
@@ -101,6 +105,158 @@ impl Action for Wait {
     }
 }
 
+/// Asks the client that pressed to pick a track of a music player.
+#[derive(Default)]
+pub struct PickTrack;
+
+impl ActionStatic for PickTrack {
+    const ID: &'static str = "pick-track";
+}
+
+impl Action for PickTrack {
+    fn id(&self) -> &str {
+        Self::ID
+    }
+
+    fn definition(&self) -> ActionDefinition {
+        ActionDefinition::new("Pick a track")
+            .param(Param::text("player", "Music player").required())
+    }
+
+    fn execute(&self, _cx: &Context, req: &ExecuteRequest) -> ActionResult {
+        let Some(player) = req.str_param("player").filter(|p| !p.is_empty()) else {
+            return ActionResult::failed_with(ActionError::InvalidParameter, "No player selected");
+        };
+        // Blocks until the host took the request, so this execute is still live for it.
+        match req.interactions.request_item_picker(
+            player,
+            CatalogItemKind::Track,
+            Some("What should play?"),
+        ) {
+            Ok(()) => ActionResult::Success,
+            Err(e) => ActionResult::failed_with(ActionError::Unavailable, e.message),
+        }
+    }
+}
+
+// ---- action with dynamic options, button state and icon --------------------
+
+/// Which lights are on. A real plugin would mirror a device here from an adapter.
+#[derive(Default)]
+pub struct Lights(Mutex<HashSet<String>>);
+
+/// One struct is the typed parameters (`ActionSettings`) and the form the host renders
+/// (`ActionParams`).
+#[derive(ActionSettings, ActionParams)]
+struct LightSettings {
+    #[param(label = "Light", dynamic, required)]
+    light: String,
+    #[param(label = "Brightness", slider(min = 0, max = 100))]
+    #[setting(default = 100)]
+    brightness: u32,
+}
+
+#[derive(Default)]
+pub struct ToggleLight;
+
+impl ActionStatic for ToggleLight {
+    const ID: &'static str = "toggle-light";
+}
+
+impl ToggleLight {
+    /// "on"/"off" for a selected light. Half-typed drafts arrive at `state` and `icon`
+    /// too: nothing selected is "nothing to report", not an error.
+    fn status(cx: &Context, parameters: &Map<String, Value>) -> Option<(String, &'static str)> {
+        let s: LightSettings = Settings::from(parameters).parse();
+        if s.light.is_empty() {
+            return None;
+        }
+        let on = cx
+            .try_ext::<Lights>()
+            .is_some_and(|l| l.0.lock().unwrap().contains(&s.light));
+        Some((s.light, if on { "on" } else { "off" }))
+    }
+}
+
+impl Action for ToggleLight {
+    fn id(&self) -> &str {
+        Self::ID
+    }
+
+    fn definition(&self) -> ActionDefinition {
+        ActionDefinition::new("Toggle light")
+            .description("Switches a light and shows whether it is on")
+            .params::<LightSettings>()
+            .provides_state()
+            .provides_icon()
+    }
+
+    fn execute(&self, cx: &Context, req: &ExecuteRequest) -> ActionResult {
+        let s: LightSettings = req.settings().parse();
+        if s.light.is_empty() {
+            return ActionResult::failed_with(ActionError::InvalidParameter, "No light selected");
+        }
+        let Some(lights) = cx.try_ext::<Lights>() else {
+            return ActionResult::failed("Lights are not available");
+        };
+        let mut on = lights.0.lock().unwrap();
+        let now_on = if on.remove(&s.light) {
+            false
+        } else {
+            on.insert(s.light.clone())
+        };
+        drop(on);
+        tracing::info!(light = %s.light, brightness = s.brightness, now_on, "toggled");
+        // Other buttons following this light should read their state again now.
+        cx.md().state_changed(Self::ID);
+        // Name the state `state` will report next, so the button follows at once.
+        ActionResult::expecting(if now_on { "on" } else { "off" })
+    }
+
+    fn options(&self, _cx: &Context, req: &OptionsRequest) -> OptionsResult {
+        match req.parameter.as_str() {
+            "light" => OptionsResult::new([
+                ("kitchen".into(), "Kitchen".into()),
+                ("desk".into(), "Desk lamp".into()),
+            ]),
+            _ => OptionsResult::default(),
+        }
+    }
+
+    fn state(&self, cx: &Context, parameters: &Map<String, Value>) -> Option<StateSnapshot> {
+        let (_, active) = Self::status(cx, parameters)?;
+        Some(StateSnapshot::new(
+            vec![StateDef::new("off", "Off"), StateDef::new("on", "On")],
+            Some(active),
+        ))
+    }
+
+    fn icon(&self, cx: &Context, parameters: &Map<String, Value>) -> Option<IconSnapshot> {
+        let (light, status) = Self::status(cx, parameters)?;
+        Some(IconSnapshot::content(
+            format!("{light}-{status}"),
+            "image/png",
+        ))
+    }
+
+    fn icon_content(
+        &self,
+        cx: &Context,
+        parameters: &Map<String, Value>,
+        version: &str,
+    ) -> Option<IconContent> {
+        // Only serve the version that is still current; otherwise the host keeps its image.
+        let (light, status) = Self::status(cx, parameters)?;
+        if format!("{light}-{status}") != version {
+            return None;
+        }
+        // A placeholder pixel; a real plugin renders the icon here.
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+        STANDARD.decode(PIXEL).ok().map(IconContent::png)
+    }
+}
+
 // ---- adapter (platform-neutral deck-core adapter) -------------------------
 
 pub struct HeartbeatAdapter;
@@ -155,8 +311,11 @@ fn main() -> anyhow::Result<()> {
         .identity("Hello Rust", "0.1.0")
         .add_action(SayHello)
         .add_action(Wait)
+        .add_action(ToggleLight)
+        .add_action(PickTrack)
         .add_adapter(HeartbeatAdapter)
         .add_extension(Arc::new(Stats::default()))
+        .add_extension(Arc::new(Lights::default()))
         .set_hooks(hooks);
     run_plugin(plugin)
 }

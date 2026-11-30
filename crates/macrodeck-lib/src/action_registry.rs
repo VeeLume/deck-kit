@@ -1,13 +1,19 @@
-// action_registry.rs — the plugin's action types: declaration, describe, lookup, notify fan-out.
+// action_registry.rs — the plugin's action types: the `actions` capability (declare,
+// describe, execute, options, state, icon) and the notify fan-out.
 //! Counterpart of streamdeck-lib's `action_manager`, without per-key instances.
 
-use deck_core::{ActionTarget, Context, ErasedTopic};
+use deck_core::{ActionSink, ActionTarget, Context, ErasedTopic};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::actions::Action;
-use crate::md_protocol::wire::{DeclaredCapability, VersionRange};
+use crate::action_ops::{self, ActionOp, IconContentResult};
+use crate::actions::{Action, CancelToken, icon_to_wire, state_to_wire};
+use crate::capability::Capability;
+use crate::context::MdContextExt;
+use crate::md_protocol::wire::{
+    CapabilityInvoke, DeclaredCapability, ProtocolError, VersionRange, codes,
+};
 
 pub(crate) struct ActionRegistry {
     actions: Vec<Arc<dyn Action>>,
@@ -43,7 +49,7 @@ impl ActionRegistry {
         self.actions
             .iter()
             .map(|a| DeclaredCapability {
-                kind: "actions".into(),
+                kind: action_ops::KIND.into(),
                 local_id: a.id().to_string(),
                 version_range: VersionRange {
                     minimum: 1,
@@ -70,16 +76,74 @@ impl ActionRegistry {
             a.init(cx);
         }
     }
+}
 
-    pub(crate) fn notify_topic(&self, cx: &Context, topic: &str, event: &ErasedTopic) {
-        if let Some(ix) = self.by_topic.get(topic) {
+impl Capability for ActionRegistry {
+    fn kind(&self) -> &'static str {
+        action_ops::KIND
+    }
+
+    fn declared(&self) -> Vec<DeclaredCapability> {
+        ActionRegistry::declared(self)
+    }
+
+    fn invoke(
+        &self,
+        cx: &Context,
+        id: &str,
+        call: &CapabilityInvoke,
+        cancel: &CancelToken,
+    ) -> Result<Value, ProtocolError> {
+        let op = ActionOp::parse(call)?;
+        let action = || {
+            self.get(&call.local_id)
+                .ok_or_else(|| ProtocolError::new(codes::INVALID_PAYLOAD, "unknown action"))
+        };
+
+        Ok(match op {
+            // The whole catalogue, whichever local id was asked.
+            ActionOp::Describe => self.describe(),
+            ActionOp::Execute(args) => {
+                let req = args.into_request(cancel.clone(), cx.md().clone(), id);
+                action()?.execute(cx, &req).into_outcome()?
+            }
+            ActionOp::Options(args) => action()?.options(cx, &args.into()).to_wire(),
+            ActionOp::State(instance) => {
+                state_to_wire(action()?.state(cx, &instance.parameters).as_ref())
+            }
+            ActionOp::Icon(instance) => {
+                icon_to_wire(action()?.icon(cx, &instance.parameters).as_ref())
+            }
+            ActionOp::IconContent(args) => {
+                let result = match action()?.icon_content(cx, &args.parameters, &args.version) {
+                    None => IconContentResult::moved_on(),
+                    // Bytes travel over the asset pipeline, never inside the reply.
+                    Some(content) => {
+                        let hash = cx.md().upload_asset(
+                            "action-icon",
+                            &content.media_type,
+                            &content.bytes,
+                        )?;
+                        IconContentResult::uploaded(hash, content.media_type)
+                    }
+                };
+                serde_json::to_value(result).expect("icon content result serializes")
+            }
+        })
+    }
+}
+
+/// Macro Deck actions are shared (`&self`), so the sink is a plain reference.
+impl ActionSink for &ActionRegistry {
+    fn notify_topic(&mut self, cx: &Context, event: &Arc<ErasedTopic>) {
+        if let Some(ix) = self.by_topic.get(event.name()) {
             for &i in ix {
                 self.actions[i].on_notify(cx, event);
             }
         }
     }
 
-    pub(crate) fn notify_target(&self, cx: &Context, target: ActionTarget, event: &ErasedTopic) {
+    fn notify_target(&mut self, cx: &Context, target: ActionTarget, event: &Arc<ErasedTopic>) {
         match target {
             ActionTarget::All => self.actions.iter().for_each(|a| a.on_notify(cx, event)),
             ActionTarget::Id(id) => {

@@ -1,7 +1,7 @@
 // action_manager.rs
 use std::{collections::HashMap, sync::Arc};
 
-use deck_core::{ActionTarget, ErasedTopic};
+use deck_core::{ActionSink, ActionTarget, ErasedTopic};
 
 use crate::{
     actions::{Action, ActionFactory, ActionId},
@@ -94,32 +94,6 @@ impl ActionManager {
         }
     }
 
-    pub(crate) fn notify_topic(&mut self, cx: &Context, topic_name: &str, event: Arc<ErasedTopic>) {
-        if let Some(keys) = self.by_topic.get(topic_name) {
-            for (aid, ctx) in keys.clone() {
-                if let Some(a) = self.instances.get_mut(&(aid.clone(), ctx.clone())) {
-                    a.on_notify(cx, &ctx, event.as_ref());
-                }
-            }
-        }
-    }
-
-    /// Unified target-based notify (mirrors RuntimeMsg::ActionNotify).
-    pub fn notify_target(&mut self, cx: &Context, target: ActionTarget, event: Arc<ErasedTopic>) {
-        match target {
-            ActionTarget::All => self.notify_all(cx, Arc::clone(&event)),
-            ActionTarget::Context(ctx) => self.notify_context(cx, &ctx, Arc::clone(&event)),
-            ActionTarget::Id(action_id) => {
-                for ((aid, ctx), a) in self.instances.iter_mut() {
-                    if aid == action_id {
-                        a.on_notify(cx, ctx, event.as_ref());
-                    }
-                }
-            }
-            other => tracing::warn!(?other, "unsupported ActionTarget; notify dropped"),
-        }
-    }
-
     /// Broadcast a typed notify to all live instances.
     pub(crate) fn notify_all(&mut self, cx: &Context, event: Arc<ErasedTopic>) {
         for ((_, ctx_id), a) in self.instances.iter_mut() {
@@ -131,6 +105,33 @@ impl ActionManager {
     pub(crate) fn notify_context(&mut self, cx: &Context, ctx_id: &str, event: Arc<ErasedTopic>) {
         if let Some((_, a)) = self.instances.iter_mut().find(|((_, c), _)| c == ctx_id) {
             a.on_notify(cx, ctx_id, event.as_ref());
+        }
+    }
+}
+
+impl ActionSink for ActionManager {
+    fn notify_topic(&mut self, cx: &Context, event: &Arc<ErasedTopic>) {
+        if let Some(keys) = self.by_topic.get(event.name()) {
+            for key in keys.clone() {
+                if let Some(a) = self.instances.get_mut(&key) {
+                    a.on_notify(cx, &key.1, event.as_ref());
+                }
+            }
+        }
+    }
+
+    fn notify_target(&mut self, cx: &Context, target: ActionTarget, event: &Arc<ErasedTopic>) {
+        match target {
+            ActionTarget::All => self.notify_all(cx, Arc::clone(event)),
+            ActionTarget::Context(ctx) => self.notify_context(cx, &ctx, Arc::clone(event)),
+            ActionTarget::Id(action_id) => {
+                for ((aid, ctx), a) in self.instances.iter_mut() {
+                    if aid == action_id {
+                        a.on_notify(cx, ctx, event.as_ref());
+                    }
+                }
+            }
+            other => tracing::warn!(?other, "unsupported ActionTarget; notify dropped"),
         }
     }
 }

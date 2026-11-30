@@ -1,0 +1,17 @@
+[package]
+name = "macrodeck-macros"
+description = "Derive macros for macrodeck-lib (ActionParams)."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro-crate = "3"
+proc-macro2 = "1.0.103"
+quote = "1.0.42"
+syn = { version = "2", features = ["full"] }

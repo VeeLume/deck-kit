@@ -14,6 +14,8 @@ mod runtime;
 pub mod sd_protocol;
 mod sdpi;
 
+/// Typed action settings (`Settings`, `#[derive(ActionSettings)]`).
+pub use deck_core::settings;
 /// Keyboard/mouse input simulation (re-export of `deck-input`).
 pub use deck_input as input;
 
@@ -48,6 +50,7 @@ pub mod prelude {
         DataSourceGroup, DataSourceItem, DataSourceRequest, DataSourceResult, DataSourceResultItem,
     };
     pub use crate::simple_action_factory;
+    pub use deck_core::settings::{ActionSettings, Settings};
     pub use deck_core::{
         Adapter, AdapterError, AdapterHandle, AdapterResult, AdapterStatic, Bus, BusTyped,
         ErasedTopic, StartPolicy, TopicId, init, init_with,

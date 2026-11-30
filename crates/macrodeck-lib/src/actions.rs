@@ -6,10 +6,14 @@
 //! an [`ExecuteRequest`]. Handlers are plain blocking functions run on a worker thread;
 //! they may call the host through `cx.md()` and should honour `req.cancel`.
 
+use deck_core::settings::Settings;
 use deck_core::{Context, ErasedTopic};
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+
+use crate::md_protocol::MdClient;
+use crate::md_protocol::wire::ProtocolError;
 
 pub use deck_core::ActionStatic;
 
@@ -34,24 +38,114 @@ pub trait Action: Send + Sync + 'static {
 
     /// Topic event received (published to a subscribed topic, or targeted at this action).
     fn on_notify(&self, _cx: &Context, _event: &ErasedTopic) {}
+
+    /// `actions/options`: fill a [`Param::dynamic_choice`] list. `req.parameters` is the
+    /// (possibly unfinished) draft. Called while the user edits; keep it cheap.
+    fn options(&self, _cx: &Context, _req: &OptionsRequest) -> OptionsResult {
+        OptionsResult::default()
+    }
+
+    /// `actions/state`: the states a button can show and the active one, for the configured
+    /// `parameters`. Polled by the host; answer from state you already hold. `None` means
+    /// "nothing to report". Declare with [`ActionDefinition::provides_state`].
+    fn state(&self, _cx: &Context, _parameters: &Map<String, Value>) -> Option<StateSnapshot> {
+        None
+    }
+
+    /// `actions/icon`: the identity of the icon the button should show. Polled by the host;
+    /// bytes are only fetched through [`icon_content`](Self::icon_content) when the version
+    /// changes. `None` falls back to the button's configured icon. Declare with
+    /// [`ActionDefinition::provides_icon`].
+    fn icon(&self, _cx: &Context, _parameters: &Map<String, Value>) -> Option<IconSnapshot> {
+        None
+    }
+
+    /// `actions/icon.content`: the bytes for `version`. Return `None` when that version has
+    /// already moved on; the host then keeps the image it holds.
+    fn icon_content(
+        &self,
+        _cx: &Context,
+        _parameters: &Map<String, Value>,
+        _version: &str,
+    ) -> Option<IconContent> {
+        None
+    }
 }
 
-/// Outcome of an execution. `Failed` is shown to the user who pressed the button.
+/// Outcome of an execution. The result is a claim: `Success` says the operation
+/// completed, so never return it merely because a request was sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionResult {
+    /// It happened.
     Success,
-    Failed(String),
+    /// It happened, and the button's state provider is expected to report this state next.
+    /// The host may show it until a `state` read confirms it (or 5 s pass).
+    SuccessExpecting(String),
+    /// The provider took the request but its API genuinely cannot confirm completion.
+    /// `message` says what it is waiting on.
+    Accepted {
+        message: Option<String>,
+        expected_state: Option<String>,
+    },
+    /// It did not happen. `message` is shown to the user as-is: an explanation, without
+    /// provider internals, tokens or paths.
+    Failed { code: ActionError, message: String },
 }
 
 impl ActionResult {
+    /// Failed as a [`ActionError::ProviderError`].
     pub fn failed(message: impl Into<String>) -> Self {
-        Self::Failed(message.into())
+        Self::failed_with(ActionError::ProviderError, message)
     }
 
-    pub(crate) fn to_wire(&self) -> Value {
+    /// Failed, with the reason a client can react to.
+    pub fn failed_with(code: ActionError, message: impl Into<String>) -> Self {
+        Self::Failed {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// Success, naming the state id [`Action::state`] will report next.
+    pub fn expecting(state_id: impl Into<String>) -> Self {
+        Self::SuccessExpecting(state_id.into())
+    }
+
+    /// Taken, not yet confirmed; `message` says what it is waiting on.
+    pub fn accepted(message: impl Into<String>) -> Self {
+        Self::Accepted {
+            message: Some(message.into()),
+            expected_state: None,
+        }
+    }
+
+    /// `ActionExecuteResult` on success; a failure is the invocation's error, so the host
+    /// records it and tells the client that pressed.
+    pub(crate) fn into_outcome(self) -> Result<Value, ProtocolError> {
         match self {
-            Self::Success => json!({ "accepted": true }),
-            Self::Failed(m) => json!({ "accepted": false, "message": m }),
+            Self::Success => Ok(json!({})),
+            Self::SuccessExpecting(id) => Ok(json!({ "expectedStateId": id })),
+            Self::Accepted {
+                message,
+                expected_state,
+            } => {
+                let mut v = json!({ "accepted": true });
+                if let Some(m) = message {
+                    v["message"] = json!(m);
+                }
+                if let Some(s) = expected_state {
+                    v["expectedStateId"] = json!(s);
+                }
+                Ok(v)
+            }
+            Self::Failed { code, message } => {
+                let message = if message.is_empty() {
+                    "The action failed without saying why.".to_string()
+                } else {
+                    message
+                };
+                Err(ProtocolError::new(code.as_str(), &message))
+            }
         }
     }
 }
@@ -60,7 +154,82 @@ impl<E: std::fmt::Display> From<Result<(), E>> for ActionResult {
     fn from(r: Result<(), E>) -> Self {
         match r {
             Ok(()) => Self::Success,
-            Err(e) => Self::Failed(e.to_string()),
+            Err(e) => Self::failed(e.to_string()),
+        }
+    }
+}
+
+/// Why an action failed. Shared across plugins so a client can react to the same
+/// condition the same way; reuse one of these before inventing [`Other`](Self::Other).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ActionError {
+    /// No usable configuration: no account, no instance, nothing set up.
+    NotConfigured,
+    /// Configured, but the provider is not reachable right now.
+    NotConnected,
+    /// Missing scope, grant or OS permission.
+    PermissionDenied,
+    /// The provider errored: an unexpected response, a broken call.
+    ProviderError,
+    /// The provider understood the request and declined it.
+    ProviderRejected,
+    /// A parameter is missing, malformed or unusable.
+    InvalidParameter,
+    /// What the action targets does not exist.
+    NotFound,
+    /// Completion could not be confirmed in time.
+    Timeout,
+    /// Not available here: wrong platform, unsupported provider version.
+    Unavailable,
+    /// A code of the plugin's own (`UPPER_SNAKE_CASE`).
+    Other(String),
+}
+
+impl ActionError {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::NotConfigured => "NOT_CONFIGURED",
+            Self::NotConnected => "NOT_CONNECTED",
+            Self::PermissionDenied => "PERMISSION_DENIED",
+            Self::ProviderError => "PROVIDER_ERROR",
+            Self::ProviderRejected => "PROVIDER_REJECTED",
+            Self::InvalidParameter => "INVALID_PARAMETER",
+            Self::NotFound => "NOT_FOUND",
+            Self::Timeout => "TIMEOUT",
+            Self::Unavailable => "UNAVAILABLE",
+            Self::Other(code) => code,
+        }
+    }
+}
+
+/// What an action can do outside Macro Deck. Macro Deck asks the user before an AI client
+/// (MCP) runs an action that declares one, so declare the category that fits best.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RiskCategory {
+    /// Runs code.
+    Scripts,
+    /// Starts, stops or opens programs, runs a command.
+    Programs,
+    /// Keystrokes, mouse or text.
+    Input,
+    /// Requests to an address the parameters choose.
+    Network,
+    /// Opens, reads or writes files.
+    Files,
+    /// Shuts down, restarts, suspends.
+    Power,
+}
+
+impl RiskCategory {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Scripts => "scripts",
+            Self::Programs => "programs",
+            Self::Input => "input",
+            Self::Network => "network",
+            Self::Files => "files",
+            Self::Power => "power",
         }
     }
 }
@@ -75,6 +244,10 @@ pub struct ActionDefinition {
     name: String,
     description: String,
     params: Vec<Param>,
+    provides_state: bool,
+    provides_icon: bool,
+    role: Option<String>,
+    risk: Option<RiskCategory>,
 }
 
 impl ActionDefinition {
@@ -83,7 +256,32 @@ impl ActionDefinition {
             name: name.into(),
             description: String::new(),
             params: vec![],
+            provides_state: false,
+            provides_icon: false,
+            role: None,
+            risk: None,
         }
+    }
+    /// A job the action does for Macro Deck itself (an SDK `ActionRoles` value such as
+    /// `run-script`). A role fixes the parameters the action must declare.
+    pub fn role(mut self, role: impl Into<String>) -> Self {
+        self.role = Some(role.into());
+        self
+    }
+    /// What the action can do outside Macro Deck; see [`RiskCategory`].
+    pub fn risk(mut self, category: RiskCategory) -> Self {
+        self.risk = Some(category);
+        self
+    }
+    /// The action implements [`Action::state`]; a button can adopt it as its state provider.
+    pub fn provides_state(mut self) -> Self {
+        self.provides_state = true;
+        self
+    }
+    /// The action implements [`Action::icon`]; a button can adopt it as its icon provider.
+    pub fn provides_icon(mut self) -> Self {
+        self.provides_icon = true;
+        self
     }
     pub fn description(mut self, d: impl Into<String>) -> Self {
         self.description = d.into();
@@ -93,22 +291,39 @@ impl ActionDefinition {
         self.params.push(p);
         self
     }
+    /// Take the parameters from a `#[derive(ActionParams)]` struct, one per field.
+    pub fn params<T: ActionParams>(mut self) -> Self {
+        self.params.extend(T::params());
+        self
+    }
     pub fn name(&self) -> &str {
         &self.name
     }
 
     pub(crate) fn to_wire(&self, local_id: &str) -> Value {
-        json!({
+        let mut v = json!({
             "localId": local_id,
             "name": self.name,
             "description": self.description,
             "parameters": self.params.iter().map(|p| p.0.clone()).collect::<Vec<_>>(),
-        })
+            "supportsDynamicOptions": self.params.iter().any(|p| p.0["dynamicOptions"] == true),
+            "providesState": self.provides_state,
+            "providesIcon": self.provides_icon,
+        });
+        // Absent means none, which is what a host that predates the fields expects.
+        if let Some(role) = &self.role {
+            v["role"] = json!(role);
+        }
+        if let Some(risk) = self.risk {
+            v["riskCategory"] = json!(risk.as_str());
+        }
+        v
     }
 }
 
 /// One declared parameter. The host renders the editor; there is no HTML inspector.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(transparent)]
 pub struct Param(Value);
 
 impl Param {
@@ -145,6 +360,31 @@ impl Param {
             .collect();
         p
     }
+    /// A list filled by [`Action::options`] each time it opens.
+    pub fn dynamic_choice(name: &str, label: &str) -> Self {
+        let mut p = Self::base(name, "DynamicChoice", label);
+        p.0["dynamicOptions"] = json!(true);
+        p
+    }
+    /// `#rrggbb` colour picker.
+    pub fn color(name: &str, label: &str) -> Self {
+        Self::base(name, "Color", label)
+    }
+    pub fn file(name: &str, label: &str) -> Self {
+        Self::base(name, "File", label)
+    }
+    pub fn folder(name: &str, label: &str) -> Self {
+        Self::base(name, "Folder", label)
+    }
+    /// Let the user type to filter a (dynamic) choice by label.
+    pub fn searchable(mut self) -> Self {
+        self.0["searchable"] = json!(true);
+        self
+    }
+    pub fn description(mut self, text: &str) -> Self {
+        self.0["description"] = json!(text);
+        self
+    }
     pub fn required(mut self) -> Self {
         self.0["required"] = json!(true);
         self
@@ -161,6 +401,257 @@ impl Param {
     pub fn only_when(mut self, other: &str, values: &[&str]) -> Self {
         self.0["visibleWhen"] = json!({ "parameterName": other, "values": values });
         self
+    }
+}
+
+/// The configuration form of an action, declared by the struct that holds its settings.
+/// Generated with `#[derive(ActionParams)]`; use it with [`ActionDefinition::params`].
+pub trait ActionParams {
+    /// One parameter per field, in order.
+    fn params() -> Vec<Param>;
+}
+
+/// `#[derive(ActionParams)]`.
+pub use macrodeck_macros::ActionParams;
+
+/// The editor a field of this type gets when `#[param(..)]` names none.
+pub trait ParamType {
+    fn param(name: &str, label: &str) -> Param;
+}
+
+impl ParamType for String {
+    fn param(name: &str, label: &str) -> Param {
+        Param::text(name, label)
+    }
+}
+impl ParamType for bool {
+    fn param(name: &str, label: &str) -> Param {
+        Param::toggle(name, label)
+    }
+}
+impl ParamType for std::path::PathBuf {
+    fn param(name: &str, label: &str) -> Param {
+        Param::file(name, label)
+    }
+}
+macro_rules! number_param {
+    ($($t:ty),*) => {$(
+        impl ParamType for $t {
+            fn param(name: &str, label: &str) -> Param {
+                Param::number(name, label)
+            }
+        }
+    )*};
+}
+number_param!(u8, u16, u32, u64, i32, i64, f64);
+impl<T: ParamType> ParamType for Option<T> {
+    fn param(name: &str, label: &str) -> Param {
+        T::param(name, label)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic options, state and icon
+// ---------------------------------------------------------------------------
+
+/// One `actions/options` request.
+#[derive(Debug, Clone)]
+pub struct OptionsRequest {
+    /// The parameter whose list is wanted.
+    pub parameter: String,
+    /// Text the user typed into a searchable field.
+    pub filter: Option<String>,
+    /// The rest of the draft, possibly unfinished.
+    pub parameters: Map<String, Value>,
+}
+
+impl OptionsRequest {
+    /// The draft as [`Settings`], e.g. `req.settings().parse::<MySettings>()`.
+    pub fn settings(&self) -> Settings {
+        Settings::from(&self.parameters)
+    }
+    pub fn str_param(&self, name: &str) -> Option<&str> {
+        self.parameters.get(name).and_then(Value::as_str)
+    }
+}
+
+/// Answer to an `actions/options` request.
+#[derive(Debug, Clone, Default)]
+pub struct OptionsResult {
+    /// `(value, label)` pairs.
+    pub options: Vec<(String, String)>,
+    /// Explains an empty list (not connected, a prerequisite missing). Replaces the options.
+    pub error: Option<String>,
+    /// Let the user type a value that is not in the list.
+    pub allows_custom_value: bool,
+    /// Let the editor reuse the answer for this long.
+    pub cache_seconds: Option<u32>,
+}
+
+impl OptionsResult {
+    pub fn new(options: impl IntoIterator<Item = (String, String)>) -> Self {
+        Self {
+            options: options.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            error: Some(message.into()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn to_wire(&self) -> Value {
+        let mut v = json!({
+            "options": self.options.iter()
+                .map(|(value, label)| json!({ "value": value, "label": label }))
+                .collect::<Vec<_>>(),
+            "allowsCustomValue": self.allows_custom_value,
+        });
+        if let Some(e) = &self.error {
+            v["error"] = json!(e);
+        }
+        if let Some(c) = self.cache_seconds {
+            v["cacheSeconds"] = json!(c);
+        }
+        v
+    }
+}
+
+/// One state a button can be in. `id` is persisted in the user's profile: stable
+/// lowercase kebab-case, never renamed.
+#[derive(Debug, Clone)]
+pub struct StateDef {
+    pub id: String,
+    pub label: String,
+    /// `#rrggbb`, applied only when a button adopts the state for the first time.
+    pub background_color: Option<String>,
+    pub label_color: Option<String>,
+}
+
+impl StateDef {
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            background_color: None,
+            label_color: None,
+        }
+    }
+    pub fn background(mut self, color: impl Into<String>) -> Self {
+        self.background_color = Some(color.into());
+        self
+    }
+    pub fn label_color(mut self, color: impl Into<String>) -> Self {
+        self.label_color = Some(color.into());
+        self
+    }
+}
+
+/// The state set and the active state (`None`: the set is known, none is active).
+#[derive(Debug, Clone)]
+pub struct StateSnapshot {
+    pub states: Vec<StateDef>,
+    pub active: Option<String>,
+}
+
+impl StateSnapshot {
+    pub fn new(states: Vec<StateDef>, active: Option<&str>) -> Self {
+        Self {
+            states,
+            active: active.map(str::to_string),
+        }
+    }
+}
+
+pub(crate) fn state_to_wire(s: Option<&StateSnapshot>) -> Value {
+    let Some(s) = s.filter(|s| !s.states.is_empty()) else {
+        return json!({ "hasValue": false, "states": [] });
+    };
+    let states: Vec<Value> = s
+        .states
+        .iter()
+        .map(|d| {
+            let mut v = json!({ "id": d.id, "label": d.label });
+            if d.background_color.is_some() || d.label_color.is_some() {
+                let mut a = json!({});
+                if let Some(c) = &d.background_color {
+                    a["backgroundColor"] = json!(c);
+                }
+                if let Some(c) = &d.label_color {
+                    a["labelColor"] = json!(c);
+                }
+                v["defaultAppearance"] = a;
+            }
+            v
+        })
+        .collect();
+    let mut v = json!({ "hasValue": true, "states": states });
+    if let Some(a) = &s.active {
+        v["activeStateId"] = json!(a);
+    }
+    v
+}
+
+/// What a button's icon currently is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IconSnapshot {
+    /// Deliberately blank.
+    NoIcon,
+    /// The plugin's own bytes, fetched through [`Action::icon_content`] when `version`
+    /// changes. `media_type` must be `image/*`.
+    Content { version: String, media_type: String },
+    /// An icon the host already has (`ty`: `icon-pack` or `plugin-icon`). No bytes.
+    Reference {
+        version: String,
+        ty: String,
+        reference: String,
+    },
+}
+
+impl IconSnapshot {
+    pub fn content(version: impl Into<String>, media_type: impl Into<String>) -> Self {
+        Self::Content {
+            version: version.into(),
+            media_type: media_type.into(),
+        }
+    }
+}
+
+pub(crate) fn icon_to_wire(s: Option<&IconSnapshot>) -> Value {
+    match s {
+        None => json!({ "hasValue": false }),
+        Some(IconSnapshot::NoIcon) => json!({ "hasValue": true, "version": "", "noIcon": true }),
+        Some(IconSnapshot::Content {
+            version,
+            media_type,
+        }) => json!({ "hasValue": true, "version": version, "mediaType": media_type }),
+        Some(IconSnapshot::Reference {
+            version,
+            ty,
+            reference,
+        }) => json!({
+            "hasValue": true,
+            "version": version,
+            "reference": { "type": ty, "reference": reference },
+        }),
+    }
+}
+
+/// Icon bytes for one version.
+#[derive(Debug, Clone)]
+pub struct IconContent {
+    pub bytes: Vec<u8>,
+    pub media_type: String,
+}
+
+impl IconContent {
+    pub fn png(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            media_type: "image/png".into(),
+        }
     }
 }
 
@@ -181,9 +672,15 @@ pub struct ExecuteRequest {
     pub automation_id: Option<String>,
     /// Set when the host cancels the invocation or its deadline passes.
     pub cancel: CancelToken,
+    /// Ask the client that pressed to pick something, while this execution runs.
+    pub interactions: Interactions,
 }
 
 impl ExecuteRequest {
+    /// The parameters as [`Settings`], e.g. `req.settings().parse::<MySettings>()`.
+    pub fn settings(&self) -> Settings {
+        Settings::from(&self.parameters)
+    }
     pub fn str_param(&self, name: &str) -> Option<&str> {
         self.parameters.get(name).and_then(Value::as_str)
     }
@@ -193,17 +690,100 @@ impl ExecuteRequest {
     pub fn bool_param(&self, name: &str) -> Option<bool> {
         self.parameters.get(name).and_then(Value::as_bool)
     }
+}
 
-    pub(crate) fn from_wire(args: &Value, cancel: CancelToken) -> Self {
-        let s = |k: &str| args[k].as_str().map(str::to_string);
+/// What a music-player item picker lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogItemKind {
+    Track,
+    Playlist,
+}
+
+/// Pickers the host shows on the client that pressed (`action-interactions`).
+///
+/// The host honours a request only while the execution it belongs to is still running, so
+/// call these from [`Action::execute`] before returning. Each call blocks until the host
+/// has taken the request (not until the user picked); the choice reaches the music player
+/// `instance_id` names, not this action. `Ok` does not mean a picker opened: there may be
+/// no client to show it on.
+#[derive(Clone)]
+pub struct Interactions {
+    client: MdClient,
+    execute_id: String,
+    origin_client_id: Option<String>,
+}
+
+impl Interactions {
+    pub(crate) fn new(
+        client: MdClient,
+        execute_id: String,
+        origin_client_id: Option<String>,
+    ) -> Self {
         Self {
-            parameters: args["parameters"].as_object().cloned().unwrap_or_default(),
-            origin_client_id: s("originClientId"),
-            owner_widget_id: s("ownerWidgetId"),
-            script_id: s("scriptId"),
-            automation_id: s("automationId"),
-            cancel,
+            client,
+            execute_id,
+            origin_client_id,
         }
+    }
+
+    /// Let the user pick a track or playlist of the music player `instance_id` to play.
+    pub fn request_item_picker(
+        &self,
+        instance_id: &str,
+        kind: CatalogItemKind,
+        prompt: Option<&str>,
+    ) -> Result<(), ProtocolError> {
+        let kind = match kind {
+            CatalogItemKind::Track => "Track",
+            CatalogItemKind::Playlist => "Playlist",
+        };
+        self.request(
+            "request-item-picker",
+            json!({ "instanceId": instance_id, "kind": kind }),
+            prompt,
+        )
+    }
+
+    /// Let the user pick the device the music player `instance_id` plays on, optionally
+    /// starting playback there.
+    pub fn request_device_picker(
+        &self,
+        instance_id: &str,
+        start_playback: bool,
+        prompt: Option<&str>,
+    ) -> Result<(), ProtocolError> {
+        self.request(
+            "request-device-picker",
+            json!({ "instanceId": instance_id, "startPlayback": start_playback }),
+            prompt,
+        )
+    }
+
+    fn request(
+        &self,
+        operation: &str,
+        mut arguments: Value,
+        prompt: Option<&str>,
+    ) -> Result<(), ProtocolError> {
+        // The host checks that this names a live execute of this plugin.
+        arguments["executeCorrelationId"] = json!(self.execute_id);
+        if let Some(c) = &self.origin_client_id {
+            arguments["originClientId"] = json!(c);
+        }
+        if let Some(p) = prompt {
+            arguments["prompt"] = json!(p);
+        }
+        self.client
+            .invoke("action-interactions", operation, Some(arguments))
+            .map(|_| ())
+    }
+}
+
+impl std::fmt::Debug for Interactions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Interactions")
+            .field("execute_id", &self.execute_id)
+            .finish_non_exhaustive()
     }
 }
 
@@ -279,18 +859,51 @@ mod tests {
         assert_eq!(w["parameters"][0]["required"], true);
         assert_eq!(w["parameters"][1]["options"][0]["value"], "a");
         assert_eq!(w["parameters"][1]["visibleWhen"]["parameterName"], "name");
-        assert_eq!(ActionResult::Success.to_wire(), json!({ "accepted": true }));
-        assert_eq!(ActionResult::failed("x").to_wire()["accepted"], false);
+        assert!(w.get("role").is_none() && w.get("riskCategory").is_none());
+
+        let w = ActionDefinition::new("Run")
+            .role("run-script")
+            .risk(RiskCategory::Programs)
+            .to_wire("run");
+        assert_eq!(
+            (w["role"].as_str(), w["riskCategory"].as_str()),
+            (Some("run-script"), Some("programs"))
+        );
     }
 
     #[test]
-    fn execute_request_from_wire() {
-        let r = ExecuteRequest::from_wire(
-            &json!({ "parameters": { "n": 2.5 }, "originClientId": "c1" }),
-            CancelToken::default(),
+    fn results_map_to_the_execute_contract() {
+        // Success carries no `accepted`: on the wire that flag means "not confirmed".
+        assert_eq!(ActionResult::Success.into_outcome().unwrap(), json!({}));
+        assert_eq!(
+            ActionResult::expecting("on").into_outcome().unwrap(),
+            json!({ "expectedStateId": "on" })
         );
-        assert_eq!(r.f64_param("n"), Some(2.5));
-        assert_eq!(r.origin_client_id.as_deref(), Some("c1"));
-        assert!(r.owner_widget_id.is_none());
+        assert_eq!(
+            ActionResult::accepted("waiting for the bridge")
+                .into_outcome()
+                .unwrap(),
+            json!({ "accepted": true, "message": "waiting for the bridge" })
+        );
+
+        // A failure is the invocation's error, coded.
+        let e = ActionResult::failed_with(ActionError::NotConnected, "Bridge offline")
+            .into_outcome()
+            .unwrap_err();
+        assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            ("NOT_CONNECTED", "Bridge offline")
+        );
+        let e = ActionResult::failed("").into_outcome().unwrap_err();
+        assert_eq!(e.code, "PROVIDER_ERROR");
+        assert!(!e.message.is_empty());
+        let e = ActionResult::from(Err::<(), _>("boom"))
+            .into_outcome()
+            .unwrap_err();
+        assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            ("PROVIDER_ERROR", "boom")
+        );
+        assert_eq!(ActionError::Other("MY_CODE".into()).as_str(), "MY_CODE");
     }
 }

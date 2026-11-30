@@ -11,7 +11,10 @@ mod adapters_manager;
 mod bus;
 mod context;
 mod events;
+mod hooks;
 mod logger;
+mod runtime;
+pub mod settings;
 
 pub use crate::actions::ActionStatic;
 pub use crate::adapters::{
@@ -21,9 +24,13 @@ pub use crate::adapters_manager::AdapterManager;
 pub use crate::bus::{Bus, BusTyped};
 pub use crate::context::{Context, Extensions};
 pub use crate::events::{ActionTarget, AdapterControl, AdapterTarget, ErasedTopic, TopicId};
+pub use crate::hooks::{HookFn, HookKind, Hooks};
 pub use crate::logger::{init, init_with};
+pub use crate::runtime::{ActionSink, ChannelBus, CoreMsg, CoreRuntime};
+pub use crate::settings::{ActionSettings, SettingValue, Settings};
 
 pub mod prelude {
+    pub use crate::settings::{ActionSettings, Settings};
     pub use crate::{
         ActionStatic, Adapter, AdapterError, AdapterHandle, AdapterResult, AdapterStatic, Bus,
         BusTyped, Context, ErasedTopic, Extensions, StartPolicy, TopicId, init, init_with,

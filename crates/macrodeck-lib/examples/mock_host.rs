@@ -76,8 +76,11 @@ async fn sessions(
         StatusCode::CREATED,
         Json(json!({
             "sessionId": SESSION_ID, "sessionToken": TOKEN, "negotiatedVersion": max, "capabilities": caps,
-            "limits": {"maxMessageBytes": 262144, "maxConcurrentInvocations": 32},
-            "timeouts": {"handshakeMs": 10000}
+            "limits": {"maxMessageBytes": 262144, "maxConcurrentInvocations": 32,
+                       "queueHighWatermark": 3, "queueLowWatermark": 1},
+            "timeouts": {"handshake": "00:00:10", "capabilityInvoke": "00:00:30",
+                         "keepAliveInterval": "00:00:20", "keepAliveTimeout": "00:01:00",
+                         "sessionResumeWindow": "00:01:00"}
         })),
     )
         .into_response()
@@ -100,6 +103,19 @@ async fn ws(State(s): State<Shared>, headers: HeaderMap, up: WebSocketUpgrade) -
         .on_upgrade(move |sock| async move {
             let _ = s.sockets.send(sock);
         })
+}
+
+/// Every envelope from the plugin within `within` (pings answered, not returned).
+async fn collect(sock: &mut WebSocket, within: Duration) -> Vec<Value> {
+    let deadline = Instant::now() + within;
+    let mut all = vec![];
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match recv(sock, left).await {
+            Some(v) => all.push(v),
+            None => break,
+        }
+    }
+    all
 }
 
 /// Next JSON envelope from the plugin, answering its pings on the way.
@@ -195,8 +211,8 @@ async fn main() -> anyhow::Result<()> {
             req,
         );
         r.check(
-            "session request declares two actions",
-            req["capabilities"].as_array().map(Vec::len) == Some(2),
+            "session request declares four actions",
+            req["capabilities"].as_array().map(Vec::len) == Some(4),
             req,
         );
     }
@@ -221,7 +237,7 @@ async fn main() -> anyhow::Result<()> {
         &decl,
     );
     send(&mut sock, json!({"type":"capability.declare.ack","id":id(),"correlationId":decl["id"],
-        "payload":{"capabilities":[{"kind":"actions","accepted":true,"negotiatedVersion":1},{"kind":"actions","accepted":true,"negotiatedVersion":1}]}})).await?;
+        "payload":{"capabilities":[{"kind":"actions","accepted":true,"negotiatedVersion":1},{"kind":"actions","accepted":true,"negotiatedVersion":1},{"kind":"actions","accepted":true,"negotiatedVersion":1},{"kind":"actions","accepted":true,"negotiatedVersion":1}]}})).await?;
 
     // --- capability serialization
     let inv = invoke("actions", "say-hello", "describe", json!({}));
@@ -235,9 +251,26 @@ async fn main() -> anyhow::Result<()> {
         "actions/describe returns the catalogue, correlated",
         res["type"] == "capability.result"
             && res["correlationId"] == inv["id"]
-            && actions.len() == 2
+            && actions.len() == 4
             && actions[0]["parameters"][0]["type"] == "Text",
         &res,
+    );
+    let light = actions
+        .iter()
+        .find(|a| a["localId"] == "toggle-light")
+        .cloned()
+        .unwrap_or_default();
+    r.check(
+        "an action describes its form and what it provides",
+        light["parameters"][0]["type"] == "DynamicChoice"
+            && light["parameters"][0]["dynamicOptions"] == true
+            && light["parameters"][1]["type"] == "Slider"
+            && light["parameters"][1]["defaultValue"] == 100
+            && light["supportsDynamicOptions"] == true
+            && light["providesState"] == true
+            && light["providesIcon"] == true
+            && actions[0]["providesState"] == false,
+        &light,
     );
 
     let inv = invoke(
@@ -262,9 +295,348 @@ async fn main() -> anyhow::Result<()> {
     .await?;
     let res = recv(&mut sock, t).await.unwrap_or_default();
     r.check(
-        "execute answers accepted after host.result",
-        res["correlationId"] == inv["id"] && res["payload"]["data"]["accepted"] == true,
+        "execute answers success after host.result, not 'accepted'",
+        res["correlationId"] == inv["id"]
+            && res["payload"]["data"].is_object()
+            && res["payload"]["data"].get("accepted").is_none(),
         &res,
+    );
+
+    // --- options, state and icon
+    let params = json!({"light":"kitchen"});
+    let inv = invoke(
+        "actions",
+        "toggle-light",
+        "options",
+        json!({"parameterName":"light","currentParameters":{}}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "actions/options lists the dynamic choices",
+        res["correlationId"] == inv["id"]
+            && res["payload"]["data"]["options"][0] == json!({"value":"kitchen","label":"Kitchen"})
+            && res["payload"]["data"]["options"].as_array().map(Vec::len) == Some(2),
+        &res,
+    );
+
+    let inv = invoke("actions", "toggle-light", "state", json!({"parameters":{}}));
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "actions/state on an unfinished draft reports nothing",
+        res["correlationId"] == inv["id"] && res["payload"]["data"]["hasValue"] == false,
+        &res,
+    );
+
+    let inv = invoke(
+        "actions",
+        "toggle-light",
+        "execute",
+        json!({"parameters":params}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let update = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "the handler's state_changed sends state.update for its action",
+        update["type"] == "state.update"
+            && update["payload"] == json!({"kind":"actions","localId":"toggle-light"}),
+        &update,
+    );
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "execute names the state it expects next",
+        res["correlationId"] == inv["id"]
+            && res["payload"]["data"].get("accepted").is_none()
+            && res["payload"]["data"]["expectedStateId"] == "on",
+        &res,
+    );
+
+    let inv = invoke(
+        "actions",
+        "toggle-light",
+        "state",
+        json!({"parameters":params}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "actions/state reports the state set and the active state",
+        res["payload"]["data"]["hasValue"] == true
+            && res["payload"]["data"]["activeStateId"] == "on"
+            && res["payload"]["data"]["states"][0] == json!({"id":"off","label":"Off"})
+            && res["payload"]["data"]["states"].as_array().map(Vec::len) == Some(2),
+        &res,
+    );
+
+    let inv = invoke(
+        "actions",
+        "toggle-light",
+        "icon",
+        json!({"parameters":params}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "actions/icon answers an identity, not bytes",
+        res["payload"]["data"]["hasValue"] == true
+            && res["payload"]["data"]["version"] == "kitchen-on"
+            && res["payload"]["data"]["mediaType"] == "image/png",
+        &res,
+    );
+
+    let inv = invoke(
+        "actions",
+        "toggle-light",
+        "icon.content",
+        json!({"parameters":params,"version":"kitchen-on"}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let begin = recv(&mut sock, t).await.unwrap_or_default();
+    let asset_id = begin["payload"]["assetId"].clone();
+    r.check(
+        "icon.content starts an action-icon asset upload",
+        begin["type"] == "asset.begin"
+            && begin["payload"]["kind"] == "action-icon"
+            && begin["payload"]["mimeType"] == "image/png"
+            && begin["payload"]["contentHash"].as_str().map(str::len) == Some(64),
+        &begin,
+    );
+    send(&mut sock, json!({"type":"asset.ack","id":id(),"correlationId":begin["id"],"payload":{"assetId":asset_id,"accepted":true}})).await?;
+    let chunk = recv(&mut sock, t).await.unwrap_or_default();
+    let bytes = {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        STANDARD
+            .decode(chunk["payload"]["data"].as_str().unwrap_or_default())
+            .unwrap_or_default()
+    };
+    r.check(
+        "the bytes follow as one indexed base64 chunk, after the ack",
+        chunk["type"] == "asset.chunk"
+            && chunk["payload"]["index"] == 0
+            && bytes.len() as u64 == begin["payload"]["totalBytes"].as_u64().unwrap_or(0)
+            && bytes.starts_with(b"\x89PNG"),
+        &chunk,
+    );
+    send(&mut sock, json!({"type":"asset.ack","id":id(),"correlationId":chunk["id"],"payload":{"assetId":asset_id,"index":0,"accepted":true}})).await?;
+    let commit = recv(&mut sock, t).await.unwrap_or_default();
+    send(&mut sock, json!({"type":"asset.ack","id":id(),"correlationId":commit["id"],"payload":{"assetId":asset_id,"accepted":true}})).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "icon.content answers the uploaded content hash after the commit",
+        commit["type"] == "asset.commit"
+            && res["correlationId"] == inv["id"]
+            && res["payload"]["data"]["hasValue"] == true
+            && res["payload"]["data"]["contentHash"] == begin["payload"]["contentHash"],
+        &res,
+    );
+
+    let inv = invoke(
+        "actions",
+        "toggle-light",
+        "icon.content",
+        json!({"parameters":params,"version":"kitchen-off"}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "icon.content for a version that moved on uploads nothing",
+        res["type"] == "capability.result" && res["payload"]["data"]["hasValue"] == false,
+        &res,
+    );
+
+    // --- failures, pickers
+    let inv = invoke(
+        "actions",
+        "toggle-light",
+        "execute",
+        json!({"parameters":{}}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "a failed execute is the invocation's error, with its code and message",
+        res["correlationId"] == inv["id"]
+            && res.get("payload").is_none()
+            && res["error"]["code"] == "INVALID_PARAMETER"
+            && res["error"]["message"] == "No light selected",
+        &res,
+    );
+
+    let inv = invoke(
+        "actions",
+        "pick-track",
+        "execute",
+        json!({"parameters":{"player":"spotify::main"},"originClientId":"client-1"}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let call = recv(&mut sock, t).await.unwrap_or_default();
+    let a = &call["payload"]["arguments"];
+    r.check(
+        "a picker names the live execute and the client that pressed",
+        call["type"] == "host.invoke"
+            && call["payload"]["api"] == "action-interactions"
+            && call["payload"]["operation"] == "request-item-picker"
+            && a["executeCorrelationId"] == inv["id"]
+            && a["originClientId"] == "client-1"
+            && a["instanceId"] == "spotify::main"
+            && a["kind"] == "Track"
+            && a["prompt"] == "What should play?",
+        &call,
+    );
+    let early = recv(&mut sock, Duration::from_millis(300)).await;
+    r.check(
+        "the execute is not answered before the host took the picker request",
+        early.is_none(),
+        format!("{early:?}"),
+    );
+    send(
+        &mut sock,
+        json!({"type":"host.result","id":id(),"correlationId":call["id"],"payload":{"data":{}}}),
+    )
+    .await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "then the execute answers",
+        res["correlationId"] == inv["id"] && res["payload"]["data"].is_object(),
+        &res,
+    );
+
+    // --- backpressure: the host pauses the plugin
+    send(
+        &mut sock,
+        json!({"type":"flow.pause","id":id(),"payload":{"reason":"full"}}),
+    )
+    .await?;
+    let inv = invoke(
+        "actions",
+        "toggle-light",
+        "execute",
+        json!({"parameters":params}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let during = collect(&mut sock, Duration::from_millis(400)).await;
+    r.check(
+        "while paused, the capability.result flows and state.update is held back",
+        during.len() == 1 && during[0]["correlationId"] == inv["id"],
+        format!("{during:?}"),
+    );
+    send(
+        &mut sock,
+        json!({"type":"flow.resume","id":id(),"payload":{"reason":"drained"}}),
+    )
+    .await?;
+    let held = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "flow.resume releases the held state.update",
+        held["type"] == "state.update",
+        &held,
+    );
+
+    send(
+        &mut sock,
+        json!({"type":"flow.pause","id":id(),"payload":{"reason":"full","resumeAfterMs":300}}),
+    )
+    .await?;
+    let paused_at = Instant::now();
+    let inv = invoke(
+        "actions",
+        "toggle-light",
+        "execute",
+        json!({"parameters":params}),
+    );
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    let held = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "a pause with resumeAfterMs lifts itself without flow.resume",
+        res["correlationId"] == inv["id"]
+            && held["type"] == "state.update"
+            && paused_at.elapsed() >= Duration::from_millis(300),
+        &held,
+    );
+
+    // --- backpressure: the plugin pauses the host (watermarks 3 / 1 from the session)
+    let waits: Vec<Value> = (0..4)
+        .map(|_| {
+            invoke(
+                "actions",
+                "wait",
+                "execute",
+                json!({"parameters":{"seconds":0.5}}),
+            )
+        })
+        .collect();
+    for w in &waits {
+        send(&mut sock, w.clone()).await?;
+    }
+    let got = collect(&mut sock, Duration::from_secs(2)).await;
+    let pos = |ty: &str| got.iter().position(|v| v["type"] == ty);
+    let results = got
+        .iter()
+        .filter(|v| v["type"] == "capability.result")
+        .count();
+    r.check(
+        "past the high watermark the plugin sends flow.pause, and flow.resume once drained",
+        matches!((pos("flow.pause"), pos("flow.resume")), (Some(p), Some(q)) if p < q)
+            && results == 4,
+        format!("{got:?}"),
+    );
+
+    // --- idempotency
+    let mut inv = invoke(
+        "actions",
+        "say-hello",
+        "execute",
+        json!({"parameters":{"name":"Once"}}),
+    );
+    inv["idempotencyKey"] = json!("greet-once");
+    send(&mut sock, inv.clone()).await?;
+    let call = recv(&mut sock, t).await.unwrap_or_default();
+    send(
+        &mut sock,
+        json!({"type":"host.result","id":id(),"correlationId":call["id"],"payload":{"data":{}}}),
+    )
+    .await?;
+    let first = recv(&mut sock, t).await.unwrap_or_default();
+    let mut retry = invoke(
+        "actions",
+        "say-hello",
+        "execute",
+        json!({"parameters":{"name":"Once"}}),
+    );
+    retry["idempotencyKey"] = json!("greet-once");
+    send(&mut sock, retry.clone()).await?;
+    let replay = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "a retry with a finished idempotency key replays the result without running again",
+        first["correlationId"] == inv["id"]
+            && replay["type"] == "capability.result"
+            && replay["correlationId"] == retry["id"]
+            && replay["payload"] == first["payload"],
+        &replay,
+    );
+
+    let mut slow = invoke(
+        "actions",
+        "wait",
+        "execute",
+        json!({"parameters":{"seconds":0.5}}),
+    );
+    slow["idempotencyKey"] = json!("slow-once");
+    let mut dup = slow.clone();
+    dup["id"] = json!(id());
+    send(&mut sock, slow.clone()).await?;
+    send(&mut sock, dup.clone()).await?;
+    let a = recv(&mut sock, t).await.unwrap_or_default();
+    let b = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "a repeat while the key is in flight -> DUPLICATE_IDEMPOTENCY_KEY",
+        a["correlationId"] == dup["id"]
+            && a["error"]["code"] == "DUPLICATE_IDEMPOTENCY_KEY"
+            && b["correlationId"] == slow["id"]
+            && b["payload"]["data"].is_object(),
+        format!("{a} / {b}"),
     );
 
     // --- protocol robustness

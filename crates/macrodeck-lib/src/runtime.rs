@@ -1,20 +1,24 @@
 // runtime.rs — wires the plugin together and runs the runtime (dispatcher) thread.
 //!
 //! Threads, mirroring streamdeck-lib:
-//! - **runtime thread** (std): owns hooks, the action registry's notify fan-out and the
-//!   `AdapterManager`; drains the one `RuntimeMsg` channel the bus writes to.
-//! - **session** (tokio): HTTP bootstrap, the WebSocket, capability dispatch; action
-//!   handlers run on tokio's blocking pool so they can call the host synchronously.
+//! - **runtime thread** (std): drains the one `RuntimeMsg` channel. Bus traffic goes to
+//!   `deck_core::CoreRuntime` (hooks, adapters, notify fan-out), shared with streamdeck-lib;
+//!   session events become hook events here.
+//! - **session** (the thread `run_plugin` was called on): HTTP bootstrap, then one loop that
+//!   owns the WebSocket.
+//! - **workers**: a pool that runs capability handlers, so they can block and call the host.
+//! - **health** and **host watch**: one small thread each.
 //! - **adapters**: their own threads, as on Stream Deck.
 
-use crossbeam_channel::{Receiver, unbounded};
-use deck_core::{AdapterManager, AdapterTarget, Context, StartPolicy};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use deck_core::{Context, CoreRuntime};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio_util::sync::CancellationToken;
 
 use crate::action_registry::ActionRegistry;
+use crate::actions::CancelToken;
 use crate::bus::{Emitter, RuntimeMsg, SessionEvent};
+use crate::capability::Capability;
 use crate::context::MdPlatform;
 use crate::health::{self, Info, SessionStatus};
 use crate::hooks::{AppHooks, HookEvent};
@@ -22,31 +26,26 @@ use crate::host_watch;
 use crate::launch::{LaunchConfig, Mode};
 use crate::md_protocol::MdClient;
 use crate::plugin::Plugin;
-use crate::session::{self, SessionDeps};
+use crate::session::{self, Invocations, SessionDeps};
 
-pub(crate) async fn run(plugin: Plugin, cfg: LaunchConfig) -> anyhow::Result<()> {
-    let shutdown = CancellationToken::new();
+pub(crate) fn run(plugin: Plugin, cfg: LaunchConfig) -> anyhow::Result<()> {
+    let shutdown = CancelToken::default();
     let status = Arc::new(SessionStatus::default());
     let name = plugin.name.clone().unwrap_or_else(|| cfg.plugin_id.clone());
 
-    if let Some(addr) = cfg.health_addr {
-        let info = Arc::new(Info {
+    if let Some(addr) = &cfg.health_addr {
+        let info = Info {
             plugin_id: cfg.plugin_id.clone(),
             name: name.clone(),
             version: plugin.version.clone(),
             mode: format!("{:?}", cfg.mode),
-        });
-        let s = status.clone();
-        tokio::spawn(async move {
-            if let Err(e) = health::serve(addr, s, info).await {
-                tracing::error!("health endpoint failed: {e:#}");
-            }
-        });
+        };
+        health::spawn(addr, status.clone(), info)?;
     }
     if cfg.mode == Mode::Managed
         && let Some(pid) = cfg.host_pid
     {
-        tokio::spawn(host_watch::watch(pid, shutdown.clone()));
+        host_watch::spawn(pid, shutdown.clone())?;
     }
 
     // ---------- bus, client, context ----------
@@ -69,32 +68,37 @@ pub(crate) async fn run(plugin: Plugin, cfg: LaunchConfig) -> anyhow::Result<()>
         .store(registry.len(), std::sync::atomic::Ordering::Relaxed);
 
     // ---------- runtime thread ----------
+    // The session starts only once hooks and actions are initialised, so the host can
+    // never invoke an action before its `init`.
+    let (ready_tx, ready_rx) = bounded::<()>(1);
     let dispatcher = {
         let (cx, registry, hooks, adapters) =
             (cx.clone(), registry.clone(), plugin.hooks, plugin.adapters);
         std::thread::Builder::new()
             .name("macrodeck-runtime".into())
-            .spawn(move || dispatch_loop(cx, registry, hooks, adapters, rt_rx))?
+            .spawn(move || dispatch_loop(cx, registry, hooks, adapters, rt_rx, ready_tx))?
     };
+    let _ = ready_rx.recv();
 
-    // ---------- session (until stop) ----------
-    let result = session::run(SessionDeps {
+    // ---------- session (until stop), on this thread ----------
+    let capabilities: Vec<Arc<dyn Capability>> = vec![registry];
+    session::run(&SessionDeps {
         cfg,
         name,
         version: plugin.version,
-        registry,
+        capabilities,
         cx,
         client: client.clone(),
         events: rt_tx.clone(),
+        invocations: Invocations::new(status.clone()),
         status,
         shutdown,
-    })
-    .await;
+    });
 
     client.detach();
     let _ = rt_tx.send(RuntimeMsg::Exit);
-    let _ = tokio::task::spawn_blocking(move || dispatcher.join()).await;
-    result
+    let _ = dispatcher.join();
+    Ok(())
 }
 
 fn dispatch_loop(
@@ -103,61 +107,36 @@ fn dispatch_loop(
     hooks: AppHooks,
     adapters: Vec<Arc<dyn deck_core::Adapter + Send + Sync>>,
     rx: Receiver<RuntimeMsg>,
+    ready: Sender<()>,
 ) {
-    hooks.fire(&cx, &HookEvent::Init);
+    let mut core = CoreRuntime::new(cx.clone(), hooks, &adapters);
+    core.init();
     registry.init_all(&cx);
-
-    let mut adapter_mgr = AdapterManager::new(&adapters, cx.bus());
-    adapter_mgr.start_by_policy(&cx, StartPolicy::Eager);
     // Macro Deck has no "monitored application" signal, so OnAppLaunch adapters only start
     // through bus.adapter(AdapterControl::Start(..)).
+    core.start_eager_adapters();
+    let _ = ready.send(());
 
-    use RuntimeMsg::*;
+    let mut actions: &ActionRegistry = &registry;
     while let Ok(msg) = rx.recv() {
         match msg {
-            Publish(event) => {
-                hooks.fire(&cx, &HookEvent::ActionNotify(&event));
-                hooks.fire(&cx, &HookEvent::AdapterNotify(&AdapterTarget::All, &event));
-                registry.notify_topic(&cx, event.name(), &event);
-                adapter_mgr.notify_topic_name(event.name(), event);
-            }
-            ActionNotify { target, event } => {
-                hooks.fire(&cx, &HookEvent::ActionNotify(&event));
-                registry.notify_target(&cx, target, &event);
-            }
-            AdapterNotify { target, event } => {
-                hooks.fire(&cx, &HookEvent::AdapterNotify(&target, &event));
-                adapter_mgr.notify_target(target, event);
-            }
-            Adapter(ctl) => {
-                hooks.fire(&cx, &HookEvent::AdapterControl(&ctl));
-                adapter_mgr.control(&cx, ctl);
-            }
-            Session(SessionEvent::Opened {
+            RuntimeMsg::Core(msg) => core.handle(msg, &mut actions),
+            RuntimeMsg::Session(SessionEvent::Opened {
                 resumed,
                 negotiated_version,
-            }) => {
-                hooks.fire(
-                    &cx,
-                    &HookEvent::SessionOpened {
-                        resumed,
-                        negotiated_version,
-                    },
-                );
-            }
-            Session(SessionEvent::Lost) => hooks.fire(&cx, &HookEvent::SessionLost),
-            HostState { api, data } => hooks.fire(
-                &cx,
-                &HookEvent::HostState {
-                    api: &api,
-                    data: &data,
-                },
-            ),
-            Exit => break,
+            }) => core.fire(&HookEvent::SessionOpened {
+                resumed,
+                negotiated_version,
+            }),
+            RuntimeMsg::Session(SessionEvent::Lost) => core.fire(&HookEvent::SessionLost),
+            RuntimeMsg::HostState { api, data } => core.fire(&HookEvent::HostState {
+                api: &api,
+                data: &data,
+            }),
+            RuntimeMsg::Exit => break,
         }
     }
 
-    hooks.fire(&cx, &HookEvent::Exit);
-    adapter_mgr.shutdown();
+    core.shutdown();
     tracing::info!("runtime exit");
 }

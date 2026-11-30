@@ -20,11 +20,13 @@ This file documents two things:
 
 | Crate | Role | Depends on |
 |-------|------|-----------|
-| `crates/deck-core` | Platform-neutral: `TopicId`/`ErasedTopic`, targeting (`ActionTarget`, `AdapterTarget`, `AdapterControl`), `Bus`/`BusTyped`, `Adapter`/`AdapterHandle`/`StartPolicy` + `AdapterManager`, `Extensions`, the shared `Context`, `ActionStatic`, logging (`init`, `init_with`) | — |
+| `crates/deck-core` | Platform-neutral: `TopicId`/`ErasedTopic`, targeting (`ActionTarget`, `AdapterTarget`, `AdapterControl`), `Bus`/`BusTyped`, `Adapter`/`AdapterHandle`/`StartPolicy` + `AdapterManager`, `Extensions`, the shared `Context`, `ActionStatic`, typed settings (`Settings`, `ActionSettings`), the shared runtime core (`Hooks`, `ChannelBus`, `CoreMsg`, `CoreRuntime`, `ActionSink`), logging (`init`, `init_with`) | `deck-macros` |
+| `crates/deck-macros` | Proc macro `#[derive(ActionSettings)]` (read a struct from a button's settings) | — |
 | `crates/deck-input` | Keyboard/mouse simulation (`InputCombo`, `Key`, `Modifiers`, parser, Windows executor) + `InputAdapter` / `InputBusExt`. `build.rs` generates the `Key` enum (scan codes). | `deck-core` |
 | `crates/streamdeck-lib` | Stream Deck protocol (`SdClient`, `incoming`/`outgoing`), per-key `Action` trait + `ActionFactory`, action manager, threaded runtime, launch args, PI datasource helpers, `GlobalSettings`, hooks | `deck-core`, `deck-input`, `streamdeck-views-macros` |
 | `crates/streamdeck-views-macros` | Proc macros (`simple_action_factory!`, `#[view]` for protocol enums) | — |
-| `crates/macrodeck-lib` | Macro Deck 3: `Action` trait (`actions` kind), `Plugin` builder, `MdClient` (`host.invoke`), `MdContextExt`, hooks, runtime thread + tokio session (bootstrap, WebSocket, reconnect/resume, health routes, host-process watch). Examples: `hello_plugin` + scripted `mock_host`. | `deck-core`, `deck-input` |
+| `crates/macrodeck-lib` | Macro Deck 3: `Action` trait (`actions` kind: execute, dynamic options, button state, button icon), `Plugin` builder, `MdClient` (`host.invoke`), `MdContextExt`, hooks, runtime thread + threaded session (bootstrap, WebSocket, reconnect/resume, health routes, host-process watch). No async runtime. Examples: `hello_plugin` + scripted `mock_host`. | `deck-core`, `deck-input`, `macrodeck-macros` |
+| `crates/macrodeck-macros` | Proc macro `#[derive(ActionParams)]` (declare a Macro Deck action's form from its settings struct) | — |
 
 **Rules for the split:**
 
@@ -33,6 +35,8 @@ This file documents two things:
 - Stream Deck access is the `SdContextExt` trait (`cx.sd()`, `cx.globals()`, `cx.sdpi()`), in the `streamdeck_lib` prelude. Code that imports the prelude glob needs no change; code that names `Context` without the prelude must also import `SdContextExt`.
 - `Bus` has no platform-output method. Stream Deck output goes through `SdClient` (`cx.sd()`).
 - Target enums are `#[non_exhaustive]`: platform crates match them with a fallback arm; `AdapterManager::control` applies `AdapterControl` for every runtime.
+- What both runtimes do the same way lives in `deck-core` once: `Hooks<K>` (each platform's `AppHooks` is an alias with its own `HookEvent`), `ChannelBus` + `CoreMsg` (the `Bus` plugin code gets), and `CoreRuntime` (init/exit hooks, eager adapters, dispatch of publish / notify / adapter control). A platform's `RuntimeMsg` wraps `CoreMsg` in one variant and its loop only handles platform traffic. `CoreRuntime::handle` contains a panic in a hook or `on_notify`, so one faulty handler cannot stop the bus.
+- `deck_core::settings` only *reads* values (`Settings`, `#[derive(ActionSettings)]`). Declaring a configuration form is a platform matter and stays out of `deck-core`: property inspector HTML on Stream Deck, `#[derive(ActionParams)]` in `macrodeck-lib`.
 
 **Public surface of `streamdeck-lib` (from `prelude`):**
 
@@ -42,6 +46,7 @@ This file documents two things:
 | Adapters | `Adapter`, `AdapterStatic`, `AdapterHandle`, `AdapterResult`, `AdapterError`, `StartPolicy` |
 | Bus / events | `Bus`, `BusTyped`, `TopicId`, `ErasedTopic` |
 | Context | `Context`, `Extensions`, `GlobalSettings`, `SdContextExt` |
+| Settings | `Settings`, `ActionSettings` (trait + derive) |
 | Hooks | `AppHooks`, `HookEvent` |
 | Entry | `Plugin`, `run_plugin`, `run_with_defaults`, `parse_launch_args` |
 | Logging | `init`, `init_with` |
@@ -50,7 +55,7 @@ This file documents two things:
 
 `streamdeck_lib::input` is a re-export of `deck-input`, so `streamdeck_lib::input::{InputCombo, InputBusExt, …}` paths are unchanged. The crate root additionally re-exports `ActionTarget`, `AdapterTarget`, `AdapterControl`, `HookFn`, `Sdpi`, `LaunchArgs`, `parse_from`.
 
-**streamdeck-lib internal modules:** `plugin` (builder), `actions`, `action_manager` (per-key instances), `bus` (`Emitter` + `RuntimeMsg`, the Stream Deck `Bus` impl), `context` (`GlobalSettings`, `SdContextExt`, `Sdpi`), `hooks`, `sd_protocol`, `sdpi`, `launch`, `runtime`.
+**streamdeck-lib internal modules:** `plugin` (builder), `actions`, `action_manager` (per-key instances; the `ActionSink`), `bus` (`RuntimeMsg`; `Emitter` is `ChannelBus<RuntimeMsg>`), `context` (`GlobalSettings`, `SdContextExt`, `Sdpi`), `hooks` (`HookEvent`; `AppHooks` is `Hooks<StreamDeck>`), `sd_protocol`, `sdpi`, `launch`, `runtime` (WebSocket + Stream Deck events; bus traffic goes to `CoreRuntime`).
 
 ---
 
@@ -62,31 +67,45 @@ Same shape as `streamdeck-lib`, so the two read alike:
 |---|---|---|
 | `Plugin` | `Plugin` (+ `.identity(name, version)`) | same builder methods: `add_action`, `add_adapter`, `add_extension`, `set_hooks` |
 | `Action` (per-key instance, `&mut self`) | `Action` (one shared object per type, `&self`, `Send + Sync`) | no per-key instances on Macro Deck: `definition()` + `execute(cx, req) -> ActionResult` |
-| `action_manager` | `action_registry` (internal) | declare / describe / lookup / topic fan-out |
+| `action_manager` | `action_registry` + `action_ops` (internal) | the `actions` capability: declare, describe, execute, options, state, icon; topic fan-out. `action_ops::ActionOp` is the typed operation with its arguments |
 | `SdClient`, `sd_protocol::{incoming, outgoing}` | `MdClient`, `md_protocol::wire` | `MdClient::invoke(api, op, args)` covers every host API; typed helpers on top (`notify`, `desktop_notification`) |
 | `SdContextExt` (`cx.sd()`, `cx.globals()`, `cx.sdpi()`) | `MdContextExt` (`cx.md()`, `cx.data_dir()`, `cx.is_managed()`) | both on the shared `deck_core::Context` |
 | PI HTML + `sdpi` datasources | `ActionDefinition` + `Param` builders | the host renders the configuration form |
-| `bus` (`Emitter`, `RuntimeMsg`) | `bus` (`Emitter`, `RuntimeMsg`) | Macro Deck's `RuntimeMsg` carries session events and `host.state` pushes instead of SD in/out events |
+| `bus` (`RuntimeMsg`) | `bus` (`RuntimeMsg`) | both wrap `deck_core::CoreMsg`; Macro Deck's adds session events and `host.state` pushes instead of SD in/out events |
 | `hooks` (`AppHooks`, SD `HookEvent`) | `hooks` (`AppHooks`, MD `HookEvent`) | `Init`, `Exit`, `SessionOpened`, `SessionLost`, `HostState { api, data }`, runtime mirrors |
 | `launch::run_plugin` (CLI args) | `launch::run_plugin` (supervisor env vars) | both block until the plugin should stop |
-| `runtime` (one thread + WebSocket reader) | `runtime` (runtime thread) + `session` (tokio) | see threading below |
+| `runtime` (one thread + WebSocket reader) | `runtime` (runtime thread) + `session/` | see threading below |
+| — | `capability` (internal) | the trait one capability kind implements; the session dispatches by `kind` and knows nothing else about it |
 
-**Threading.** The *runtime thread* owns hooks, action notify fan-out and the `AdapterManager`, draining the single `RuntimeMsg` channel the bus writes to. That's exactly the streamdeck-lib model, so hooks and `on_notify` never race each other. The *session* runs on a private tokio runtime: HTTP bootstrap, the WebSocket, reconnect/resume, the `/_macrodeck/*` routes and capability dispatch. Each `execute` runs on tokio's blocking pool (at most 32 at once), so handlers are plain blocking code and can call `cx.md().invoke(..)` synchronously. *Adapters* run on their own threads, as on Stream Deck. Plugin code never sees `async`.
+**Threading.** Plain threads, no async runtime.
+
+- The *runtime thread* drains the single `RuntimeMsg` channel. Bus traffic goes to `deck_core::CoreRuntime` (hooks, action notify fan-out, the `AdapterManager`), exactly as on Stream Deck, so hooks and `on_notify` never race each other. Session events become hook events here.
+- The *session thread* is the one `run_plugin` blocks on: HTTP bootstrap, then one loop that owns the WebSocket. Reads use a 10 ms timeout so the same loop also writes the outbound queue, pings and expires invocation deadlines. Only this thread touches the socket; everything else (`MdClient`, workers) queues text for it.
+- A *worker pool* (grows on demand to 32 threads) runs capability handlers, so `execute`, `options`, `state` and `icon` are plain blocking code and can call `cx.md().invoke(..)`.
+- *Health* (`/_macrodeck/*`) and the *host-process watch* have one small thread each. *Adapters* run on their own threads, as on Stream Deck.
+
+**Session layout** (`src/session/`): `mod.rs` is the lifecycle (create a session, run a connection, then stop / resume / start over); `bootstrap.rs` the HTTP exchange; `connection.rs` connect, handshake, the socket loop and routing; `invocations.rs` running invocations with deadlines, cancellation and the idempotency cache. Host messages are parsed into the typed `md_protocol::wire::Incoming`; outgoing ones are built by `Envelope` constructors (`Envelope::hello`, `::capability_result`, …). Do not match on message-type strings or assemble envelopes inline anywhere else.
 
 **Rules:**
 
-- `MdClient` calls block. Call them from action handlers, hooks or adapter threads, never from inside an async task.
-- Honour `req.cancel` in long handlers: `req.cancel.wait(dur)` sleeps and wakes early on cancel; `is_cancelled()` polls. The runtime answers `CANCELLED`/`TIMEOUT` itself, and a handler's late result is discarded.
+- `MdClient` calls block. Call them from action handlers and adapter threads. A hook runs on the runtime thread, which also delivers every topic event, so a slow host call from a hook holds those up: hand it to a thread.
+- Honour `req.cancel` in long handlers: `req.cancel.wait(dur)` sleeps and wakes early on cancel; `is_cancelled()` polls. The runtime answers `CANCELLED`/`TIMEOUT` itself and discards the handler's late result, but the handler keeps its worker until it returns.
+- `state`, `icon` and `options` are polled or called while the user edits, with half-filled parameters. Answer from state the plugin already holds (an extension an adapter keeps current); never connect or do I/O there, and treat a missing value as "nothing to report" (`None`), not an error.
+- `execute` returns a claim. `ActionResult::Success` / `expecting(id)` mean it happened; `accepted(msg)` means taken but unconfirmable (never a stand-in for success); `failed_with(ActionError::NotConnected, msg)` (or `failed(msg)`, a `ProviderError`) did not happen and reaches the host as the invocation's error, with the message shown to the user as-is (cut to `maxErrorMessageLength`).
+- Declare `ActionDefinition::risk(RiskCategory::..)` for an action that runs code or programs, simulates input, reaches an address from its parameters, touches files or power: Macro Deck asks before an AI client runs it. `.role(..)` only for an SDK `ActionRoles` job. Poll intervals do not cross the protocol; the host picks them.
+- Pickers (`req.interactions.request_item_picker` / `request_device_picker`) only work while the execute runs: call them from `execute` before returning (they block until the host took the request). Modals (`show-modal`) are not supported yet: they need the `ui` capability kind.
+- The session honours backpressure and the advertised limits for you: frames other than results and host calls wait while the host has sent `flow.pause`, the plugin pauses the host past `queueHighWatermark` pending invocations, and sizes and timeouts come from the session response (`cx.md().limits()`). An `idempotencyKey` on an invocation is answered from the per-session cache; `cx.md().invoke_idempotent(.., key)` sends one.
+- A plugin cannot push a button's state or icon: the host polls. To shorten the lag, return `ActionResult::expecting(state_id)` from `execute`, and call `cx.md().state_changed(local_id)` / `cx.md().invalidate_icon(local_id)` when the underlying data changes (both are per action type, not per button).
 - `StartPolicy::OnAppLaunch` adapters do not auto-start (Macro Deck has no monitored-application signal); start them with `bus.adapter(AdapterControl::Start(..))`.
 - `ActionTarget::Context` is unsupported (no per-key contexts); use `All` or `Id`.
 - Keep `.identity(..)` equal to `manifest.json` `name`/`version`: the conformance suite compares them with `/_macrodeck/info`.
-- New capability kinds go in `session::invoke` (dispatch by `kind`/`operation`) with their public trait next to `actions`, never as ad-hoc JSON in plugin code.
+- A new capability kind implements `capability::Capability` next to its public API (as `action_registry` does for `actions`), parses its operations into a typed enum like `action_ops::ActionOp`, and is added to the `capabilities` list in `runtime::run`. The session needs no change. Never handle a kind as ad-hoc JSON in plugin code.
 
 **Testing a Macro Deck plugin:**
 
 ```bash
 cargo build -p macrodeck-lib --examples
-cargo run -p macrodeck-lib --example mock_host -- target/debug/examples/hello_plugin.exe   # scripted host, 24 checks
+cargo run -p macrodeck-lib --example mock_host -- target/debug/examples/hello_plugin.exe   # scripted host, 45 checks
 # official suite (needs `dotnet tool install --global MacroDeck.Plugin.Cli`); manifest.json next to the exe:
 macrodeck-plugin test --executable <absolute path to hello_plugin.exe>
 ```
@@ -192,6 +211,27 @@ impl Action for MyAction {
 | `init` / `teardown` | Instance created/destroyed |
 
 **Action ID convention:** always `constcat::concat!(PLUGIN_ID, ".action-name")` so the ID matches the manifest UUID.
+
+**Typed settings.** Instead of picking values out of the settings map by hand, derive `ActionSettings` on a struct and parse it. Keys are the camelCase field names (the PI's `setting=".."`); a missing or malformed value takes `default = ..`, else `Default::default()`. Numbers and booleans a PI sends as strings are accepted.
+
+```rust
+#[derive(ActionSettings, Default)]
+struct MySettings {
+    target: String,                 // "target"
+    #[setting(default = 400)]
+    hold_threshold: u64,            // "holdThreshold"
+    #[setting(rename = "iconFile")]
+    icon: Option<String>,
+    #[setting(skip)]
+    cached_label: Option<String>,   // not a setting
+}
+
+fn will_appear(&mut self, cx: &Context, ev: &WillAppear) {
+    self.settings = Settings::from(ev.settings).parse();
+}
+```
+
+Field types: `String`, `bool`, integers, `f64`, `PathBuf`, and `Option` of them. The same derive works in a Macro Deck plugin, so settings structs can live in code shared by both.
 
 ### Adapters
 
@@ -477,6 +517,84 @@ fn main() -> anyhow::Result<()> {
 ```
 
 The plugin is an executable named in `manifest.json` `entrypoints` (self-contained, no `runtime` field); the host injects `MACRO_DECK_PLUGIN_*` variables when it launches it. Action local ids are plain ids (`toggle`), not `PLUGIN_ID`-prefixed.
+
+### How a Macro Deck action differs
+
+On Stream Deck the action *is* the key and pushes its image and state. On Macro Deck the button belongs to the user: an action is a step in the button's flow, there are no per-button instances, and the host *asks* the plugin, each time with the parameters the user configured.
+
+| Method | When the host calls it | Return |
+|--------|------------------------|--------|
+| `definition` | on connect | name, description, parameters, what the action provides |
+| `execute` | a flow reaches the action | `ActionResult` |
+| `options` | a dynamic dropdown opens in the editor | the list for `req.parameter`, given the draft |
+| `state` | polled while a button follows the action | the state set and the active id |
+| `icon` | polled likewise | an identity (version) for the current icon |
+| `icon_content` | only when that version changed | the image bytes |
+
+`state` and `icon` only take effect on buttons where the user adopted the action as state or icon provider.
+
+### Parameters from a settings struct, options, state and icon
+
+One struct carries the typed values (`ActionSettings`, from `deck-core`) and the form the host renders (`ActionParams`). Both derives agree on key names and defaults.
+
+```rust
+#[derive(ActionSettings, ActionParams)]
+struct LightSettings {
+    #[param(label = "Light", dynamic, searchable, required)]
+    light: String,
+    #[param(label = "Brightness", slider(min = 0, max = 100))]
+    #[setting(default = 100)]
+    brightness: u32,
+    #[param(label = "Mode", choices("on" = "On", "off" = "Off"), only_when("light", "desk"))]
+    #[setting(default = "on")]
+    mode: String,
+}
+
+impl Action for ToggleLight {
+    fn id(&self) -> &str { Self::ID }
+
+    fn definition(&self) -> ActionDefinition {
+        ActionDefinition::new("Toggle light")
+            .params::<LightSettings>()
+            .provides_state()
+            .provides_icon()
+    }
+
+    fn execute(&self, cx: &Context, req: &ExecuteRequest) -> ActionResult {
+        let s: LightSettings = req.settings().parse();
+        let now_on = /* toggle s.light */ true;
+        ActionResult::expecting(if now_on { "on" } else { "off" })   // the state `state` reports next
+    }
+
+    fn options(&self, cx: &Context, req: &OptionsRequest) -> OptionsResult {
+        match req.parameter.as_str() {
+            "light" => OptionsResult::new([("kitchen".into(), "Kitchen".into())]),
+            _ => OptionsResult::default(),
+        }
+    }
+
+    fn state(&self, cx: &Context, parameters: &Map<String, Value>) -> Option<StateSnapshot> {
+        let s: LightSettings = Settings::from(parameters).parse();
+        if s.light.is_empty() { return None; }                      // unfinished draft
+        Some(StateSnapshot::new(
+            vec![StateDef::new("off", "Off"), StateDef::new("on", "On")],
+            Some("on"),
+        ))
+    }
+
+    fn icon(&self, cx: &Context, parameters: &Map<String, Value>) -> Option<IconSnapshot> {
+        Some(IconSnapshot::content("kitchen-on", "image/png"))      // identity only, cheap
+    }
+
+    fn icon_content(&self, cx: &Context, parameters: &Map<String, Value>, version: &str) -> Option<IconContent> {
+        Some(IconContent::png(render_png()))                        // None if `version` moved on
+    }
+}
+```
+
+`#[param(..)]` options: `label`, `description`, `placeholder`, `required`, `searchable`, `only_when("parameter", "value", ..)` and one editor: `text`, `multiline`, `number`, `toggle`, `dynamic`, `color`, `file`, `folder`, `slider(min = .., max = ..)`, `choices("value" = "Label", ..)`. Without an editor the field type picks one. State ids are persisted in the user's profile: stable lowercase kebab-case, never renamed. Icon bytes are uploaded over the protocol's asset pipeline by the runtime; `icon_content` just returns them.
+
+`examples/hello_plugin.rs` has a complete action using all of this.
 
 ---
 

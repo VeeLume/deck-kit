@@ -7,13 +7,13 @@ use std::{
     time::Duration,
 };
 
-use deck_core::{AdapterManager, AdapterTarget, StartPolicy};
+use deck_core::CoreRuntime;
 
 use crate::{
     action_manager::{ActionManager, dispatch},
     bus::{Emitter, RuntimeMsg},
     context::SdContextExt,
-    hooks::AppHooks,
+    hooks::HookEvent,
     incoming::IncomingEvent,
     launch::LaunchArgs,
     plugin::Plugin,
@@ -91,8 +91,9 @@ fn run_inner(plugin: Plugin, args: LaunchArgs, url: &str) -> anyhow::Result<()> 
     }
     info!("✅ registered: {}", args.plugin_uuid);
 
-    // ---------- fire init hooks ----------
-    plugin.hooks().fire_init(&cx);
+    // ---------- shared core: hooks, adapters, bus dispatch ----------
+    let mut core = CoreRuntime::new(cx.clone(), plugin.hooks().clone(), plugin.adapters());
+    core.init();
 
     cx.sd().get_global_settings();
 
@@ -164,13 +165,7 @@ fn run_inner(plugin: Plugin, args: LaunchArgs, url: &str) -> anyhow::Result<()> 
         });
     }
 
-    // ---------- adapters ----------
-    let mut adapter_mgr = AdapterManager::new(plugin.adapters(), cx.bus());
-
-    // Start adapters with Eager policy right away
-    adapter_mgr.start_by_policy(&cx, StartPolicy::Eager);
-    // ---------- hooks + action manager ----------
-    let hooks: AppHooks = plugin.hooks().clone();
+    core.start_eager_adapters();
     let mut mgr: ActionManager = ActionManager::new(plugin.actions().clone());
 
     // ---------- tiny burst buffer for outgoing ----------
@@ -184,33 +179,33 @@ fn run_inner(plugin: Plugin, args: LaunchArgs, url: &str) -> anyhow::Result<()> 
                 match msg {
                     // ---------- incoming SD events ----------
                     Ok(Incoming(ev)) => {
-                        hooks.fire_incoming(&cx, &ev);
+                        core.fire(&HookEvent::Incoming(&ev));
 
                         // fire hooks and adapters
                         match &ev {
                             IncomingEvent::ApplicationDidLaunch { payload } => {
-                                adapter_mgr.on_application_did_launch(&cx);
-                                hooks.fire_application_did_launch(&cx, &payload.application);
+                                core.adapters().on_application_did_launch(&cx);
+                                core.fire(&HookEvent::ApplicationDidLaunch(&payload.application));
                             }
                             IncomingEvent::ApplicationDidTerminate { payload } => {
-                                adapter_mgr.on_application_did_terminate();
-                                hooks.fire_application_did_terminate(&cx, &payload.application);
+                                core.adapters().on_application_did_terminate();
+                                core.fire(&HookEvent::ApplicationDidTerminate(&payload.application));
                             }
                             IncomingEvent::DeviceDidConnect { device, device_info } => {
-                                hooks.fire_device_did_connect(&cx, device, device_info);
+                                core.fire(&HookEvent::DeviceDidConnect(device, device_info));
                             }
                             IncomingEvent::DeviceDidDisconnect { device } => {
-                                hooks.fire_device_did_disconnect(&cx, &device);
+                                core.fire(&HookEvent::DeviceDidDisconnect(device));
                             }
                             IncomingEvent::DeviceDidChange { device, device_info } => {
-                                hooks.fire_device_did_change(&cx, device, device_info);
+                                core.fire(&HookEvent::DeviceDidChange(device, device_info));
                             }
                             IncomingEvent::DidReceiveDeepLink { payload } => {
-                                hooks.fire_did_receive_deep_link(&cx, &payload.url);
+                                core.fire(&HookEvent::DidReceiveDeepLink(&payload.url));
                             }
                             IncomingEvent::DidReceiveGlobalSettings { payload, .. } => {
                                 cx.globals().hydrate_from_sd(payload.settings.clone());
-                                hooks.fire_did_receive_global_settings(&cx, &payload.settings);
+                                core.fire(&HookEvent::DidReceiveGlobalSettings(&payload.settings));
                             }
                             _ => {}
                         }
@@ -221,7 +216,7 @@ fn run_inner(plugin: Plugin, args: LaunchArgs, url: &str) -> anyhow::Result<()> 
 
                     // ---------- outgoing SD messages ----------
                     Ok(Outgoing(msg)) => {
-                        hooks.fire_outgoing(&cx, &msg);
+                        core.fire(&HookEvent::Outgoing(&msg));
                         let was_empty = outq.is_empty();
                         outq.push_back(msg);
                         if was_empty {
@@ -230,34 +225,11 @@ fn run_inner(plugin: Plugin, args: LaunchArgs, url: &str) -> anyhow::Result<()> 
                         }
                     }
 
-                    Ok(Publish(event)) => {
-                        hooks.fire_action_notify(&cx, &event);
-                        hooks.fire_adapter_notify(&cx, &AdapterTarget::All, event.as_ref());
-                        let name = event.name();
-                        mgr.notify_topic(&cx, name, Arc::clone(&event));
-                        adapter_mgr.notify_topic_name(name, event);
-                    }
-                    // ---------- typed action notify ----------
-                    Ok(ActionNotify { target, event }) => {
-                        hooks.fire_action_notify(&cx, &event);
-                        mgr.notify_target(&cx, target, event);
-                    }
-
-                    // ---------- typed adapter notify ----------
-                    Ok(AdapterNotify { target, event }) => {
-                        hooks.fire_adapter_notify(&cx, &target, event.as_ref());
-                        adapter_mgr.notify_target(target, event);
-                    }
-
-                    // ---------- adapter control ----------
-                    Ok(RuntimeMsg::Adapter(ctl)) => {
-                        hooks.fire_adapter_control(&cx, &ctl);
-                        adapter_mgr.control(&cx, ctl);
-                    }
+                    // ---------- bus: publish, notify, adapter control ----------
+                    Ok(Core(msg)) => core.handle(msg, &mut mgr),
 
                     // ---------- exit ----------
                     Ok(Exit) => {
-                        hooks.fire_exit(&cx);
                         info!( "🔚 runtime exit requested");
                         break;
                     }
@@ -271,14 +243,14 @@ fn run_inner(plugin: Plugin, args: LaunchArgs, url: &str) -> anyhow::Result<()> 
 
             default(Duration::from_millis(100)) => {
                 drain_outgoing(&mut outq, &writer);
-                hooks.fire_tick(&cx);
-                adapter_mgr.tick();
+                core.fire(&HookEvent::Tick);
+                core.adapters().tick();
             }
         }
     }
 
     // ---------- shutdown ----------
-    adapter_mgr.shutdown();
+    core.shutdown();
 
     info!("🔚 runtime shutdown complete");
 

@@ -1,8 +1,7 @@
-// hooks.rs — app-level event hooks, mirroring streamdeck-lib's `AppHooks`.
+// hooks.rs — what a Macro Deck plugin's hooks can observe.
 
-use deck_core::{AdapterControl, AdapterTarget, Context, ErasedTopic};
+use deck_core::{AdapterControl, AdapterTarget, ErasedTopic, HookKind};
 use serde_json::Value;
-use std::sync::Arc;
 
 /// Everything a hook can observe. All hooks run on the runtime thread, in order.
 #[non_exhaustive]
@@ -32,38 +31,31 @@ pub enum HookEvent<'a> {
     AdapterControl(&'a AdapterControl),
 }
 
-pub type HookFn = dyn for<'a> Fn(&'a Context, &'a HookEvent<'a>) + Send + Sync;
+/// Marker naming [`HookEvent`] as the Macro Deck hook event type.
+#[doc(hidden)]
+pub enum MacroDeck {}
 
-/// A tiny bus of closures.
-#[derive(Clone, Default)]
-pub struct AppHooks {
-    listeners: Vec<Arc<HookFn>>,
-}
+impl HookKind for MacroDeck {
+    type Event<'a> = HookEvent<'a>;
 
-impl AppHooks {
-    pub fn new() -> Self {
-        Self::default()
+    fn init<'a>() -> HookEvent<'a> {
+        HookEvent::Init
     }
-
-    pub fn append<F>(mut self, f: F) -> Self
-    where
-        F: for<'a> Fn(&'a Context, &'a HookEvent<'a>) + Send + Sync + 'static,
-    {
-        self.listeners.push(Arc::new(f));
-        self
+    fn exit<'a>() -> HookEvent<'a> {
+        HookEvent::Exit
     }
-
-    pub fn push<F>(&mut self, f: F)
-    where
-        F: for<'a> Fn(&'a Context, &'a HookEvent<'a>) + Send + Sync + 'static,
-    {
-        self.listeners.push(Arc::new(f));
+    fn action_notify<'a>(event: &'a ErasedTopic) -> HookEvent<'a> {
+        HookEvent::ActionNotify(event)
     }
-
-    #[inline]
-    pub fn fire(&self, cx: &Context, ev: &HookEvent) {
-        for l in &self.listeners {
-            l(cx, ev);
-        }
+    fn adapter_notify<'a>(target: &'a AdapterTarget, event: &'a ErasedTopic) -> HookEvent<'a> {
+        HookEvent::AdapterNotify(target, event)
+    }
+    fn adapter_control<'a>(ctl: &'a AdapterControl) -> HookEvent<'a> {
+        HookEvent::AdapterControl(ctl)
     }
 }
+
+/// A tiny bus of closures: `AppHooks::new().append(|cx, ev| match ev { .. })`.
+pub type AppHooks = deck_core::Hooks<MacroDeck>;
+
+pub type HookFn = deck_core::HookFn<MacroDeck>;
