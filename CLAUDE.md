@@ -554,7 +554,9 @@ fn main() -> anyhow::Result<()> {
 
 The plugin is an executable named in `manifest.json` `entrypoints` (self-contained, no `runtime` field); the host injects `MACRO_DECK_PLUGIN_*` variables when it launches it.
 
-Started by hand instead (`macrodeck-plugin run --executable <path>`, an IDE), the plugin registers itself: it reads its id from the `manifest.json` next to the executable, asks the user once to approve it in Macro Deck (Developer Mode must be on), and keeps the credential in `%LOCALAPPDATA%\MacroDeck\plugins\<id>\credentials.json` (or `MACRO_DECK_PLUGIN_STATE_DIRECTORY`). `MACRO_DECK_PLUGIN_ENROLLMENT_TOKEN` enrols with a Developer token without a prompt; `MACRO_DECK_PLUGIN_PAIRING=false` forbids the prompt. A rejected or expired prompt is fatal for that run: restart the plugin to be asked again. Action local ids are plain ids (`toggle`), not `PLUGIN_ID`-prefixed.
+The plugin's directory is where its `manifest.json` is: next to the executable, or two folders above it in the `runtimes/<rid>/` layout that `macrodeck-plugin build` requires for a package (`launch::plugin_dir`). The plugin id for self-registration and the plugin icon are read from there.
+
+Started by hand instead (`macrodeck-plugin run --executable <path>`, an IDE), the plugin registers itself: it reads its id from that `manifest.json`, asks the user once to approve it in Macro Deck (Developer Mode must be on), and keeps the credential in `%LOCALAPPDATA%\MacroDeck\plugins\<id>\credentials.json` (or `MACRO_DECK_PLUGIN_STATE_DIRECTORY`). `MACRO_DECK_PLUGIN_ENROLLMENT_TOKEN` enrols with a Developer token without a prompt; `MACRO_DECK_PLUGIN_PAIRING=false` forbids the prompt. A rejected or expired prompt is fatal for that run: restart the plugin to be asked again. Action local ids are plain ids (`toggle`), not `PLUGIN_ID`-prefixed.
 
 ### How a Macro Deck action differs
 

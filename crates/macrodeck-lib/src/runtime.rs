@@ -76,10 +76,8 @@ pub(crate) fn run(plugin: Plugin, cfg: LaunchConfig) -> anyhow::Result<()> {
     );
     let registry = Arc::new(ActionRegistry::new(plugin.actions));
     host_log::spawn_shipper(client.clone(), shutdown.clone());
-    // The manifest sits next to the executable.
-    let icon = std::env::current_exe()
-        .ok()
-        .and_then(|exe| PluginIcon::from_manifest(exe.parent()?))
+    let icon = crate::launch::plugin_dir()
+        .and_then(|dir| PluginIcon::from_manifest(&dir))
         .map(Arc::new);
 
     // ---------- runtime thread ----------

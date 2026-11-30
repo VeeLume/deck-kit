@@ -51,15 +51,29 @@ fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-/// The `id` of the `manifest.json` next to the executable: how a plugin started by hand
-/// knows who it is.
+/// The plugin's directory: where its `manifest.json` is. That is next to the executable,
+/// or two levels up when the package keeps each platform's executable under
+/// `runtimes/<rid>/`, as `macrodeck-plugin build` lays it out.
+pub(crate) fn plugin_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    plugin_dir_of(&exe)
+}
+
+fn plugin_dir_of(exe: &std::path::Path) -> Option<PathBuf> {
+    exe.ancestors()
+        .skip(1)
+        .take(3)
+        .find(|dir| dir.join("manifest.json").is_file())
+        .map(PathBuf::from)
+}
+
+/// The `id` of the plugin's `manifest.json`: how a plugin started by hand knows who it is.
 fn manifest_plugin_id() -> Option<String> {
     #[derive(serde::Deserialize)]
     struct Manifest {
         id: String,
     }
-    let exe = std::env::current_exe().ok()?;
-    let text = std::fs::read_to_string(exe.parent()?.join("manifest.json")).ok()?;
+    let text = std::fs::read_to_string(plugin_dir()?.join("manifest.json")).ok()?;
     let manifest: Manifest = serde_json::from_str(&text).ok()?;
     Some(manifest.id).filter(|id| !id.is_empty())
 }
@@ -95,7 +109,8 @@ impl LaunchConfig {
         }
         let Some(plugin_id) = plugin_id.or_else(manifest_plugin_id) else {
             bail!(
-                "this plugin does not know its id: put its manifest.json next to the executable, \
+                "this plugin does not know its id: put its manifest.json next to the executable \
+                 (or two folders above it, for a runtimes/<rid>/ layout), \
                  or set MACRO_DECK_PLUGIN_ID"
             );
         };
@@ -149,7 +164,32 @@ pub fn run_plugin(plugin: crate::plugin::Plugin) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::health_bind_address;
+    use super::{health_bind_address, plugin_dir_of};
+
+    #[test]
+    fn the_manifest_is_beside_the_executable_or_above_its_runtime_folder() {
+        let root =
+            std::env::temp_dir().join(format!("macrodeck-lib-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let runtime = root.join("runtimes").join("win-x64");
+        std::fs::create_dir_all(&runtime).unwrap();
+        assert_eq!(plugin_dir_of(&runtime.join("plugin.exe")), None);
+
+        std::fs::write(root.join("manifest.json"), "{}").unwrap();
+        assert_eq!(
+            plugin_dir_of(&runtime.join("plugin.exe")),
+            Some(root.clone())
+        );
+        assert_eq!(plugin_dir_of(&root.join("plugin.exe")), Some(root.clone()));
+
+        // The nearest one wins.
+        std::fs::write(runtime.join("manifest.json"), "{}").unwrap();
+        assert_eq!(
+            plugin_dir_of(&runtime.join("plugin.exe")),
+            Some(runtime.clone())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn health_address_from_aspnetcore_urls() {
