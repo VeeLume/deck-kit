@@ -8,12 +8,14 @@
 
 use deck_core::settings::Settings;
 use deck_core::{Context, ErasedTopic};
-use serde_json::{Map, Value, json};
+use serde::Serialize;
+use serde_json::{Map, Value};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use crate::md_protocol::MdClient;
-use crate::md_protocol::wire::ProtocolError;
+use crate::action_ops::{ActionDescriptor, ChoiceOption, ExecuteResult};
+use crate::md_protocol::wire::{ProtocolError, to_data};
+use crate::md_protocol::{MdClient, host_ops};
 
 pub use deck_core::ActionStatic;
 
@@ -122,31 +124,30 @@ impl ActionResult {
     /// `ActionExecuteResult` on success; a failure is the invocation's error, so the host
     /// records it and tells the client that pressed.
     pub(crate) fn into_outcome(self) -> Result<Value, ProtocolError> {
-        match self {
-            Self::Success => Ok(json!({})),
-            Self::SuccessExpecting(id) => Ok(json!({ "expectedStateId": id })),
+        let result = match self {
+            Self::Success => ExecuteResult::default(),
+            Self::SuccessExpecting(id) => ExecuteResult {
+                expected_state_id: Some(id),
+                ..ExecuteResult::default()
+            },
             Self::Accepted {
                 message,
                 expected_state,
-            } => {
-                let mut v = json!({ "accepted": true });
-                if let Some(m) = message {
-                    v["message"] = json!(m);
-                }
-                if let Some(s) = expected_state {
-                    v["expectedStateId"] = json!(s);
-                }
-                Ok(v)
-            }
+            } => ExecuteResult {
+                accepted: true,
+                message,
+                expected_state_id: expected_state,
+            },
             Self::Failed { code, message } => {
                 let message = if message.is_empty() {
                     "The action failed without saying why.".to_string()
                 } else {
                     message
                 };
-                Err(ProtocolError::new(code.as_str(), &message))
+                return Err(ProtocolError::new(code.as_str(), &message));
             }
-        }
+        };
+        Ok(to_data(&result))
     }
 }
 
@@ -205,7 +206,8 @@ impl ActionError {
 
 /// What an action can do outside Macro Deck. Macro Deck asks the user before an AI client
 /// (MCP) runs an action that declares one, so declare the category that fits best.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum RiskCategory {
     /// Runs code.
     Scripts,
@@ -219,19 +221,6 @@ pub enum RiskCategory {
     Files,
     /// Shuts down, restarts, suspends.
     Power,
-}
-
-impl RiskCategory {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Scripts => "scripts",
-            Self::Programs => "programs",
-            Self::Input => "input",
-            Self::Network => "network",
-            Self::Files => "files",
-            Self::Power => "power",
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -300,106 +289,182 @@ impl ActionDefinition {
         &self.name
     }
 
-    pub(crate) fn to_wire(&self, local_id: &str) -> Value {
-        let mut v = json!({
-            "localId": local_id,
-            "name": self.name,
-            "description": self.description,
-            "parameters": self.params.iter().map(|p| p.0.clone()).collect::<Vec<_>>(),
-            "supportsDynamicOptions": self.params.iter().any(|p| p.0["dynamicOptions"] == true),
-            "providesState": self.provides_state,
-            "providesIcon": self.provides_icon,
-        });
-        // Absent means none, which is what a host that predates the fields expects.
-        if let Some(role) = &self.role {
-            v["role"] = json!(role);
+    pub(crate) fn descriptor(&self, local_id: &str) -> ActionDescriptor {
+        ActionDescriptor {
+            local_id: local_id.to_string(),
+            name: self.name.clone(),
+            description: self.description.clone(),
+            parameters: self.params.clone(),
+            supports_dynamic_options: self.params.iter().any(|p| p.dynamic_options),
+            provides_state: self.provides_state,
+            provides_icon: self.provides_icon,
+            role: self.role.clone(),
+            risk_category: self.risk,
         }
-        if let Some(risk) = self.risk {
-            v["riskCategory"] = json!(risk.as_str());
-        }
-        v
     }
 }
 
-/// One declared parameter. The host renders the editor; there is no HTML inspector.
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(transparent)]
-pub struct Param(Value);
+/// One declared parameter (`ActionParameterDto`). The host renders the editor; there is
+/// no HTML inspector.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Param {
+    name: String,
+    #[serde(rename = "type")]
+    ty: ParamKind,
+    label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    placeholder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_value: Option<Value>,
+    #[serde(skip_serializing_if = "is_false")]
+    required: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    multiline: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max: Option<f64>,
+    #[serde(skip_serializing_if = "is_false")]
+    show_slider: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    options: Option<Vec<ChoiceOption>>,
+    #[serde(skip_serializing_if = "is_false")]
+    dynamic_options: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    searchable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    visible_when: Option<VisibleWhen>,
+}
+
+/// The editor a parameter gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+enum ParamKind {
+    Text,
+    Number,
+    Slider,
+    Toggle,
+    Choice,
+    DynamicChoice,
+    Color,
+    File,
+    Folder,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VisibleWhen {
+    parameter_name: String,
+    values: Vec<String>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
 
 impl Param {
-    fn base(name: &str, ty: &str, label: &str) -> Self {
-        Self(json!({ "name": name, "type": ty, "label": label }))
+    fn base(name: &str, ty: ParamKind, label: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            ty,
+            label: label.to_string(),
+            description: None,
+            placeholder: None,
+            default_value: None,
+            required: false,
+            multiline: false,
+            min: None,
+            max: None,
+            show_slider: false,
+            options: None,
+            dynamic_options: false,
+            searchable: false,
+            visible_when: None,
+        }
     }
     pub fn text(name: &str, label: &str) -> Self {
-        Self::base(name, "Text", label)
+        Self::base(name, ParamKind::Text, label)
     }
     pub fn multiline_text(name: &str, label: &str) -> Self {
-        let mut p = Self::base(name, "Text", label);
-        p.0["multiline"] = json!(true);
-        p
+        Self {
+            multiline: true,
+            ..Self::base(name, ParamKind::Text, label)
+        }
     }
     pub fn number(name: &str, label: &str) -> Self {
-        Self::base(name, "Number", label)
+        Self::base(name, ParamKind::Number, label)
     }
     pub fn slider(name: &str, label: &str, min: f64, max: f64) -> Self {
-        let mut p = Self::base(name, "Slider", label);
-        p.0["min"] = json!(min);
-        p.0["max"] = json!(max);
-        p.0["showSlider"] = json!(true);
-        p
+        Self {
+            min: Some(min),
+            max: Some(max),
+            show_slider: true,
+            ..Self::base(name, ParamKind::Slider, label)
+        }
     }
     pub fn toggle(name: &str, label: &str) -> Self {
-        Self::base(name, "Toggle", label)
+        Self::base(name, ParamKind::Toggle, label)
     }
     /// A fixed list of `(value, label)` options.
     pub fn choice(name: &str, label: &str, options: &[(&str, &str)]) -> Self {
-        let mut p = Self::base(name, "Choice", label);
-        p.0["options"] = options
+        let options = options
             .iter()
-            .map(|(v, l)| json!({ "value": v, "label": l }))
+            .map(|(value, label)| ChoiceOption {
+                value: value.to_string(),
+                label: label.to_string(),
+            })
             .collect();
-        p
+        Self {
+            options: Some(options),
+            ..Self::base(name, ParamKind::Choice, label)
+        }
     }
     /// A list filled by [`Action::options`] each time it opens.
     pub fn dynamic_choice(name: &str, label: &str) -> Self {
-        let mut p = Self::base(name, "DynamicChoice", label);
-        p.0["dynamicOptions"] = json!(true);
-        p
+        Self {
+            dynamic_options: true,
+            ..Self::base(name, ParamKind::DynamicChoice, label)
+        }
     }
     /// `#rrggbb` colour picker.
     pub fn color(name: &str, label: &str) -> Self {
-        Self::base(name, "Color", label)
+        Self::base(name, ParamKind::Color, label)
     }
     pub fn file(name: &str, label: &str) -> Self {
-        Self::base(name, "File", label)
+        Self::base(name, ParamKind::File, label)
     }
     pub fn folder(name: &str, label: &str) -> Self {
-        Self::base(name, "Folder", label)
+        Self::base(name, ParamKind::Folder, label)
     }
     /// Let the user type to filter a (dynamic) choice by label.
     pub fn searchable(mut self) -> Self {
-        self.0["searchable"] = json!(true);
+        self.searchable = true;
         self
     }
     pub fn description(mut self, text: &str) -> Self {
-        self.0["description"] = json!(text);
+        self.description = Some(text.to_string());
         self
     }
     pub fn required(mut self) -> Self {
-        self.0["required"] = json!(true);
+        self.required = true;
         self
     }
     pub fn default_value(mut self, v: impl Into<Value>) -> Self {
-        self.0["defaultValue"] = v.into();
+        self.default_value = Some(v.into());
         self
     }
     pub fn placeholder(mut self, text: &str) -> Self {
-        self.0["placeholder"] = json!(text);
+        self.placeholder = Some(text.to_string());
         self
     }
     /// Show this parameter only while `other` has one of `values`.
     pub fn only_when(mut self, other: &str, values: &[&str]) -> Self {
-        self.0["visibleWhen"] = json!({ "parameterName": other, "values": values });
+        self.visible_when = Some(VisibleWhen {
+            parameter_name: other.to_string(),
+            values: values.iter().map(|v| v.to_string()).collect(),
+        });
         self
     }
 }
@@ -501,22 +566,6 @@ impl OptionsResult {
             ..Self::default()
         }
     }
-
-    pub(crate) fn to_wire(&self) -> Value {
-        let mut v = json!({
-            "options": self.options.iter()
-                .map(|(value, label)| json!({ "value": value, "label": label }))
-                .collect::<Vec<_>>(),
-            "allowsCustomValue": self.allows_custom_value,
-        });
-        if let Some(e) = &self.error {
-            v["error"] = json!(e);
-        }
-        if let Some(c) = self.cache_seconds {
-            v["cacheSeconds"] = json!(c);
-        }
-        v
-    }
 }
 
 /// One state a button can be in. `id` is persisted in the user's profile: stable
@@ -565,35 +614,6 @@ impl StateSnapshot {
     }
 }
 
-pub(crate) fn state_to_wire(s: Option<&StateSnapshot>) -> Value {
-    let Some(s) = s.filter(|s| !s.states.is_empty()) else {
-        return json!({ "hasValue": false, "states": [] });
-    };
-    let states: Vec<Value> = s
-        .states
-        .iter()
-        .map(|d| {
-            let mut v = json!({ "id": d.id, "label": d.label });
-            if d.background_color.is_some() || d.label_color.is_some() {
-                let mut a = json!({});
-                if let Some(c) = &d.background_color {
-                    a["backgroundColor"] = json!(c);
-                }
-                if let Some(c) = &d.label_color {
-                    a["labelColor"] = json!(c);
-                }
-                v["defaultAppearance"] = a;
-            }
-            v
-        })
-        .collect();
-    let mut v = json!({ "hasValue": true, "states": states });
-    if let Some(a) = &s.active {
-        v["activeStateId"] = json!(a);
-    }
-    v
-}
-
 /// What a button's icon currently is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IconSnapshot {
@@ -616,26 +636,6 @@ impl IconSnapshot {
             version: version.into(),
             media_type: media_type.into(),
         }
-    }
-}
-
-pub(crate) fn icon_to_wire(s: Option<&IconSnapshot>) -> Value {
-    match s {
-        None => json!({ "hasValue": false }),
-        Some(IconSnapshot::NoIcon) => json!({ "hasValue": true, "version": "", "noIcon": true }),
-        Some(IconSnapshot::Content {
-            version,
-            media_type,
-        }) => json!({ "hasValue": true, "version": version, "mediaType": media_type }),
-        Some(IconSnapshot::Reference {
-            version,
-            ty,
-            reference,
-        }) => json!({
-            "hasValue": true,
-            "version": version,
-            "reference": { "type": ty, "reference": reference },
-        }),
     }
 }
 
@@ -693,7 +693,7 @@ impl ExecuteRequest {
 }
 
 /// What a music-player item picker lists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum CatalogItemKind {
     Track,
     Playlist,
@@ -733,14 +733,14 @@ impl Interactions {
         kind: CatalogItemKind,
         prompt: Option<&str>,
     ) -> Result<(), ProtocolError> {
-        let kind = match kind {
-            CatalogItemKind::Track => "Track",
-            CatalogItemKind::Playlist => "Playlist",
-        };
         self.request(
-            "request-item-picker",
-            json!({ "instanceId": instance_id, "kind": kind }),
-            prompt,
+            host_ops::REQUEST_ITEM_PICKER,
+            PickerArguments {
+                instance_id,
+                kind: Some(kind),
+                start_playback: None,
+                ..self.picker(prompt)
+            },
         )
     }
 
@@ -753,30 +753,52 @@ impl Interactions {
         prompt: Option<&str>,
     ) -> Result<(), ProtocolError> {
         self.request(
-            "request-device-picker",
-            json!({ "instanceId": instance_id, "startPlayback": start_playback }),
-            prompt,
+            host_ops::REQUEST_DEVICE_PICKER,
+            PickerArguments {
+                instance_id,
+                kind: None,
+                start_playback: Some(start_playback),
+                ..self.picker(prompt)
+            },
         )
+    }
+
+    /// The arguments every picker request carries.
+    fn picker<'a>(&'a self, prompt: Option<&'a str>) -> PickerArguments<'a> {
+        PickerArguments {
+            // The host checks that this names a live execute of this plugin.
+            execute_correlation_id: &self.execute_id,
+            origin_client_id: self.origin_client_id.as_deref(),
+            prompt,
+            instance_id: "",
+            kind: None,
+            start_playback: None,
+        }
     }
 
     fn request(
         &self,
-        operation: &str,
-        mut arguments: Value,
-        prompt: Option<&str>,
+        op: crate::md_protocol::HostOp,
+        arguments: PickerArguments<'_>,
     ) -> Result<(), ProtocolError> {
-        // The host checks that this names a live execute of this plugin.
-        arguments["executeCorrelationId"] = json!(self.execute_id);
-        if let Some(c) = &self.origin_client_id {
-            arguments["originClientId"] = json!(c);
-        }
-        if let Some(p) = prompt {
-            arguments["prompt"] = json!(p);
-        }
-        self.client
-            .invoke("action-interactions", operation, Some(arguments))
-            .map(|_| ())
+        self.client.invoke_op(op, Some(arguments)).map(|_| ())
     }
+}
+
+/// The arguments of `action-interactions/request-item-picker` and `request-device-picker`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PickerArguments<'a> {
+    execute_correlation_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin_client_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt: Option<&'a str>,
+    instance_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<CatalogItemKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_playback: Option<bool>,
 }
 
 impl std::fmt::Debug for Interactions {
@@ -823,6 +845,7 @@ impl std::fmt::Debug for CancelToken {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::time::Instant;
 
     #[test]
@@ -853,18 +876,37 @@ mod tests {
                     .default_value("world"),
             )
             .param(Param::choice("mode", "Mode", &[("a", "A")]).only_when("name", &["x"]));
-        let w = d.to_wire("say-hello");
+        let w = to_data(&d.descriptor("say-hello"));
         assert_eq!(w["localId"], "say-hello");
         assert_eq!(w["parameters"][0]["type"], "Text");
         assert_eq!(w["parameters"][0]["required"], true);
         assert_eq!(w["parameters"][1]["options"][0]["value"], "a");
         assert_eq!(w["parameters"][1]["visibleWhen"]["parameterName"], "name");
+        assert_eq!(w["parameters"][0]["defaultValue"], "world");
+        assert!(
+            w["parameters"][0].get("multiline").is_none(),
+            "unset is absent"
+        );
+        assert_eq!(w["supportsDynamicOptions"], false);
         assert!(w.get("role").is_none() && w.get("riskCategory").is_none());
+
+        let slider = to_data(&Param::slider("b", "B", 0.0, 100.0));
+        assert_eq!(
+            slider,
+            json!({ "name": "b", "type": "Slider", "label": "B", "min": 0.0, "max": 100.0, "showSlider": true })
+        );
+        let w = ActionDefinition::new("Pick")
+            .param(Param::dynamic_choice("light", "Light").searchable())
+            .descriptor("pick");
+        let w = to_data(&w);
+        assert_eq!(w["parameters"][0]["type"], "DynamicChoice");
+        assert_eq!(w["supportsDynamicOptions"], true);
 
         let w = ActionDefinition::new("Run")
             .role("run-script")
             .risk(RiskCategory::Programs)
-            .to_wire("run");
+            .descriptor("run");
+        let w = to_data(&w);
         assert_eq!(
             (w["role"].as_str(), w["riskCategory"].as_str()),
             (Some("run-script"), Some("programs"))

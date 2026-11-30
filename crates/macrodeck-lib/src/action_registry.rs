@@ -3,16 +3,18 @@
 //! Counterpart of streamdeck-lib's `action_manager`, without per-key instances.
 
 use deck_core::{ActionSink, ActionTarget, Context, ErasedTopic};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::action_ops::{self, ActionOp, IconContentResult};
-use crate::actions::{Action, CancelToken, icon_to_wire, state_to_wire};
-use crate::capability::Capability;
+use crate::action_ops::{
+    self, ActionOp, DescribeResult, IconContentResult, IconResult, OptionsResultDto, StateResult,
+};
+use crate::actions::{Action, CancelToken};
+use crate::capability::{Capability, parse_op};
 use crate::context::MdContextExt;
 use crate::md_protocol::wire::{
-    CapabilityInvoke, DeclaredCapability, ProtocolError, VersionRange, codes,
+    CapabilityInvoke, DeclaredCapability, ProtocolError, VersionRange, codes, to_data,
 };
 
 pub(crate) struct ActionRegistry {
@@ -40,10 +42,6 @@ impl ActionRegistry {
         }
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.actions.len()
-    }
-
     /// One `actions` capability per action type, keyed by its id (like the .NET SDK).
     pub(crate) fn declared(&self) -> Vec<DeclaredCapability> {
         self.actions
@@ -61,10 +59,14 @@ impl ActionRegistry {
     }
 
     /// `actions/describe`: the whole catalogue, whichever local id was asked.
-    pub(crate) fn describe(&self) -> Value {
-        json!({
-            "actions": self.actions.iter().map(|a| a.definition().to_wire(a.id())).collect::<Vec<_>>()
-        })
+    pub(crate) fn describe(&self) -> DescribeResult {
+        DescribeResult {
+            actions: self
+                .actions
+                .iter()
+                .map(|a| a.definition().descriptor(a.id()))
+                .collect(),
+        }
     }
 
     pub(crate) fn get(&self, id: &str) -> Option<Arc<dyn Action>> {
@@ -83,7 +85,7 @@ impl Capability for ActionRegistry {
         action_ops::KIND
     }
 
-    fn declared(&self) -> Vec<DeclaredCapability> {
+    fn declared(&self, _cx: &Context) -> Vec<DeclaredCapability> {
         ActionRegistry::declared(self)
     }
 
@@ -94,27 +96,31 @@ impl Capability for ActionRegistry {
         call: &CapabilityInvoke,
         cancel: &CancelToken,
     ) -> Result<Value, ProtocolError> {
-        let op = ActionOp::parse(call)?;
         let action = || {
             self.get(&call.local_id)
                 .ok_or_else(|| ProtocolError::new(codes::INVALID_PAYLOAD, "unknown action"))
         };
 
-        Ok(match op {
+        Ok(match parse_op(action_ops::KIND, call)? {
             // The whole catalogue, whichever local id was asked.
-            ActionOp::Describe => self.describe(),
-            ActionOp::Execute(args) => {
-                let req = args.into_request(cancel.clone(), cx.md().clone(), id);
+            ActionOp::Describe => to_data(&self.describe()),
+            ActionOp::Execute { arguments } => {
+                let req = arguments.into_request(cancel.clone(), cx.md().clone(), id);
                 action()?.execute(cx, &req).into_outcome()?
             }
-            ActionOp::Options(args) => action()?.options(cx, &args.into()).to_wire(),
-            ActionOp::State(instance) => {
-                state_to_wire(action()?.state(cx, &instance.parameters).as_ref())
+            ActionOp::Options { arguments } => {
+                let result = action()?.options(cx, &arguments.into());
+                to_data(&OptionsResultDto::from(&result))
             }
-            ActionOp::Icon(instance) => {
-                icon_to_wire(action()?.icon(cx, &instance.parameters).as_ref())
+            ActionOp::State { arguments } => {
+                let state = action()?.state(cx, &arguments.parameters);
+                to_data(&StateResult::from(state.as_ref()))
             }
-            ActionOp::IconContent(args) => {
+            ActionOp::Icon { arguments } => {
+                let icon = action()?.icon(cx, &arguments.parameters);
+                to_data(&IconResult::from(icon.as_ref()))
+            }
+            ActionOp::IconContent { arguments: args } => {
                 let result = match action()?.icon_content(cx, &args.parameters, &args.version) {
                     None => IconContentResult::moved_on(),
                     // Bytes travel over the asset pipeline, never inside the reply.
@@ -127,7 +133,13 @@ impl Capability for ActionRegistry {
                         IconContentResult::uploaded(hash, content.media_type)
                     }
                 };
-                serde_json::to_value(result).expect("icon content result serializes")
+                to_data(&result)
+            }
+            ActionOp::Unsupported => {
+                return Err(ProtocolError::unsupported(
+                    action_ops::KIND,
+                    &call.operation,
+                ));
             }
         })
     }

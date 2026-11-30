@@ -51,11 +51,17 @@ pub(crate) struct SessionDeps {
 }
 
 impl SessionDeps {
+    /// Every kind's declarations; also what `/_macrodeck/diagnostics` counts.
     pub(crate) fn declared(&self) -> Vec<DeclaredCapability> {
-        self.capabilities
+        let declared: Vec<_> = self
+            .capabilities
             .iter()
-            .flat_map(|c| c.declared())
-            .collect()
+            .flat_map(|c| c.declared(&self.cx))
+            .collect();
+        self.status
+            .declared
+            .store(declared.len(), Ordering::Relaxed);
+        declared
     }
 }
 

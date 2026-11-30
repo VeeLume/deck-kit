@@ -1,4 +1,4 @@
-// capability.rs — one capability kind the plugin serves (`actions`, later `variables`, …).
+// capability.rs — one capability kind the plugin serves (`actions`, `variables`, …).
 //!
 //! The session knows nothing about what a kind does: it finds the [`Capability`] by
 //! `kind`, runs `invoke` on a worker thread and sends back what it returns. Supporting a
@@ -6,17 +6,18 @@
 //! does for actions, and registering it in `runtime::run`.
 
 use deck_core::Context;
-use serde_json::Value;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 
 use crate::actions::CancelToken;
-use crate::md_protocol::wire::{CapabilityInvoke, DeclaredCapability, ProtocolError};
+use crate::md_protocol::wire::{CapabilityInvoke, DeclaredCapability, ProtocolError, codes};
 
 pub(crate) trait Capability: Send + Sync + 'static {
     /// The protocol's name for the kind (`"actions"`).
     fn kind(&self) -> &'static str;
 
-    /// What to declare to the host for this kind.
-    fn declared(&self) -> Vec<DeclaredCapability>;
+    /// What to declare to the host for this kind (asked each time a session is created).
+    fn declared(&self, cx: &Context) -> Vec<DeclaredCapability>;
 
     /// Serve one `capability.invoke`. Blocking; runs on a worker thread. `id` is the
     /// invocation's envelope id, which host calls made on its behalf name (a picker's
@@ -29,4 +30,24 @@ pub(crate) trait Capability: Send + Sync + 'static {
         call: &CapabilityInvoke,
         cancel: &CancelToken,
     ) -> Result<Value, ProtocolError>;
+}
+
+/// Read an invocation's operation and arguments into the kind's operation enum.
+///
+/// The enum derives `Deserialize` with `#[serde(tag = "operation")]`: one variant per
+/// operation, its arguments in an `arguments` field (`#[serde(default, deserialize_with =
+/// "or_default")]` when every argument is optional), and an `#[serde(other)]` variant the
+/// kind answers with [`ProtocolError::unsupported`]. Arguments that do not fit are
+/// `INVALID_PAYLOAD`, naming the operation.
+pub(crate) fn parse_op<T: DeserializeOwned>(
+    kind: &str,
+    call: &CapabilityInvoke,
+) -> Result<T, ProtocolError> {
+    let op = json!({ "operation": call.operation, "arguments": call.arguments });
+    T::deserialize(op).map_err(|e| {
+        ProtocolError::new(
+            codes::INVALID_PAYLOAD,
+            &format!("{kind}/{} arguments: {e}", call.operation),
+        )
+    })
 }

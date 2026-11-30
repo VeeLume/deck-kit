@@ -1,57 +1,51 @@
 // action_ops.rs — the operations of the `actions` capability kind, typed.
 //!
-//! The wire names an operation with a string and carries its arguments as free-form JSON.
-//! [`ActionOp::parse`] is the one place that reads both; everything after it works with a
-//! variant and a struct per operation.
+//! [`ActionOp`] is what an `actions` invocation can ask, with each operation's arguments
+//! as a struct. serde reads the operation name and its arguments into it
+//! ([`capability::parse_op`](crate::capability::parse_op)); every argument is optional on
+//! the wire, so a missing or null `arguments` is the all-defaults value.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::actions::{CancelToken, ExecuteRequest, Interactions, OptionsRequest};
+use crate::actions::{
+    CancelToken, ExecuteRequest, IconSnapshot, Interactions, OptionsRequest, OptionsResult, Param,
+    RiskCategory, StateSnapshot,
+};
 use crate::md_protocol::MdClient;
-use crate::md_protocol::wire::{CapabilityInvoke, ProtocolError, codes};
+use crate::md_protocol::wire::or_default;
 
 pub(crate) const KIND: &str = "actions";
 
 /// One `actions/<operation>` call with its arguments.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "operation", rename_all = "lowercase")]
 pub(crate) enum ActionOp {
     /// The whole catalogue.
     Describe,
-    Execute(ExecuteArgs),
-    Options(OptionsArgs),
-    State(InstanceArgs),
-    Icon(InstanceArgs),
-    IconContent(IconContentArgs),
-}
-
-impl ActionOp {
-    pub(crate) fn parse(call: &CapabilityInvoke) -> Result<Self, ProtocolError> {
-        Ok(match call.operation.as_str() {
-            "describe" => Self::Describe,
-            "execute" => Self::Execute(arguments(call)?),
-            "options" => Self::Options(arguments(call)?),
-            "state" => Self::State(arguments(call)?),
-            "icon" => Self::Icon(arguments(call)?),
-            "icon.content" => Self::IconContent(arguments(call)?),
-            other => return Err(ProtocolError::unsupported(KIND, other)),
-        })
-    }
-}
-
-/// Read an operation's arguments; every field is optional on the wire, so a missing or
-/// null `arguments` is the all-defaults value.
-fn arguments<T: for<'de> Deserialize<'de> + Default>(
-    call: &CapabilityInvoke,
-) -> Result<T, ProtocolError> {
-    match &call.arguments {
-        None | Some(Value::Null) => Ok(T::default()),
-        Some(v) => T::deserialize(v).map_err(|e| {
-            ProtocolError::new(
-                codes::INVALID_PAYLOAD,
-                &format!("{KIND}/{} arguments: {e}", call.operation),
-            )
-        }),
-    }
+    Execute {
+        #[serde(default, deserialize_with = "or_default")]
+        arguments: ExecuteArgs,
+    },
+    Options {
+        #[serde(default, deserialize_with = "or_default")]
+        arguments: OptionsArgs,
+    },
+    State {
+        #[serde(default, deserialize_with = "or_default")]
+        arguments: InstanceArgs,
+    },
+    Icon {
+        #[serde(default, deserialize_with = "or_default")]
+        arguments: InstanceArgs,
+    },
+    #[serde(rename = "icon.content")]
+    IconContent {
+        #[serde(default, deserialize_with = "or_default")]
+        arguments: IconContentArgs,
+    },
+    #[serde(other)]
+    Unsupported,
 }
 
 /// `ActionExecuteArguments`.
@@ -123,6 +117,205 @@ pub(crate) struct IconContentArgs {
     pub version: String,
 }
 
+// ---------------------------------------------------------------------------
+// Results
+// ---------------------------------------------------------------------------
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// The result of `actions/describe`: the whole catalogue.
+#[derive(Debug, Serialize)]
+pub(crate) struct DescribeResult {
+    pub actions: Vec<ActionDescriptor>,
+}
+
+/// `ActionDescriptorDto`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ActionDescriptor {
+    pub local_id: String,
+    pub name: String,
+    pub description: String,
+    pub parameters: Vec<Param>,
+    pub supports_dynamic_options: bool,
+    pub provides_state: bool,
+    pub provides_icon: bool,
+    /// Absent means none, which is what a host that predates the field expects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub risk_category: Option<RiskCategory>,
+}
+
+/// `ActionExecuteResult` of a success. `accepted` means "taken, not confirmed", so a plain
+/// success leaves it out.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExecuteResult {
+    #[serde(skip_serializing_if = "is_false")]
+    pub accepted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_state_id: Option<String>,
+}
+
+/// `DynamicOptionsResult`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OptionsResultDto {
+    pub options: Vec<ChoiceOption>,
+    pub allows_custom_value: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_seconds: Option<u32>,
+}
+
+/// One entry of a choice list, static or dynamic.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ChoiceOption {
+    pub value: String,
+    pub label: String,
+}
+
+impl From<&OptionsResult> for OptionsResultDto {
+    fn from(r: &OptionsResult) -> Self {
+        Self {
+            options: r
+                .options
+                .iter()
+                .map(|(value, label)| ChoiceOption {
+                    value: value.clone(),
+                    label: label.clone(),
+                })
+                .collect(),
+            allows_custom_value: r.allows_custom_value,
+            error: r.error.clone(),
+            cache_seconds: r.cache_seconds,
+        }
+    }
+}
+
+/// `ActionStateResult`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StateResult {
+    pub has_value: bool,
+    pub states: Vec<StateDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_state_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StateDto {
+    pub id: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_appearance: Option<Appearance>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Appearance {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_color: Option<String>,
+}
+
+impl From<Option<&StateSnapshot>> for StateResult {
+    fn from(s: Option<&StateSnapshot>) -> Self {
+        let Some(s) = s.filter(|s| !s.states.is_empty()) else {
+            return Self {
+                has_value: false,
+                states: Vec::new(),
+                active_state_id: None,
+            };
+        };
+        let states =
+            s.states
+                .iter()
+                .map(|d| StateDto {
+                    id: d.id.clone(),
+                    label: d.label.clone(),
+                    default_appearance: (d.background_color.is_some() || d.label_color.is_some())
+                        .then(|| Appearance {
+                            background_color: d.background_color.clone(),
+                            label_color: d.label_color.clone(),
+                        }),
+                })
+                .collect();
+        Self {
+            has_value: true,
+            states,
+            active_state_id: s.active.clone(),
+        }
+    }
+}
+
+/// `ActionIconResult`: the identity of the current icon, never its bytes.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct IconResult {
+    pub has_value: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub no_icon: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference: Option<IconReference>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct IconReference {
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub reference: String,
+}
+
+impl From<Option<&IconSnapshot>> for IconResult {
+    fn from(s: Option<&IconSnapshot>) -> Self {
+        let Some(s) = s else {
+            return Self::default();
+        };
+        let mut r = Self {
+            has_value: true,
+            ..Self::default()
+        };
+        match s {
+            IconSnapshot::NoIcon => {
+                r.version = Some(String::new());
+                r.no_icon = true;
+            }
+            IconSnapshot::Content {
+                version,
+                media_type,
+            } => {
+                r.version = Some(version.clone());
+                r.media_type = Some(media_type.clone());
+            }
+            IconSnapshot::Reference {
+                version,
+                ty,
+                reference,
+            } => {
+                r.version = Some(version.clone());
+                r.reference = Some(IconReference {
+                    ty: ty.clone(),
+                    reference: reference.clone(),
+                });
+            }
+        }
+        r
+    }
+}
+
 /// `ActionIconContentResult`: the bytes went over the asset pipeline; this names them.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -155,22 +348,25 @@ impl IconContentResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capability::parse_op;
+    use crate::md_protocol::wire::{CapabilityInvoke, ProtocolError, codes};
     use serde_json::json;
 
-    fn call(operation: &str, arguments: Option<Value>) -> CapabilityInvoke {
-        serde_json::from_value(json!({
+    fn parse(operation: &str, arguments: Option<Value>) -> Result<ActionOp, ProtocolError> {
+        let call: CapabilityInvoke = serde_json::from_value(json!({
             "kind": KIND, "localId": "a", "operation": operation, "arguments": arguments,
         }))
-        .unwrap()
+        .unwrap();
+        parse_op(KIND, &call)
     }
 
     #[test]
     fn execute_arguments() {
-        let op = ActionOp::parse(&call(
+        let op = parse(
             "execute",
             Some(json!({ "parameters": { "n": 2.5 }, "originClientId": "c1" })),
-        ));
-        let Ok(ActionOp::Execute(args)) = op else {
+        );
+        let Ok(ActionOp::Execute { arguments: args }) = op else {
             panic!("an execute")
         };
         let r = args.into_request(CancelToken::default(), MdClient::default(), "inv-1");
@@ -181,14 +377,14 @@ mod tests {
 
     #[test]
     fn options_arguments() {
-        let op = ActionOp::parse(&call(
+        let op = parse(
             "options",
             Some(json!({
                 "parameterName": "light", "filter": "ki",
                 "currentParameters": { "room": "1" },
             })),
-        ));
-        let Ok(ActionOp::Options(args)) = op else {
+        );
+        let Ok(ActionOp::Options { arguments: args }) = op else {
             panic!("an options")
         };
         let r = OptionsRequest::from(args);
@@ -201,29 +397,35 @@ mod tests {
 
     #[test]
     fn missing_arguments_are_defaults() {
+        assert!(matches!(parse("describe", None), Ok(ActionOp::Describe)));
         assert!(matches!(
-            ActionOp::parse(&call("describe", None)),
+            parse("describe", Some(json!({}))),
             Ok(ActionOp::Describe)
         ));
         assert!(matches!(
-            ActionOp::parse(&call("state", None)),
-            Ok(ActionOp::State(a)) if a.parameters.is_empty()
+            parse("state", None),
+            Ok(ActionOp::State { arguments: a }) if a.parameters.is_empty()
         ));
         assert!(matches!(
-            ActionOp::parse(&call("icon.content", Some(json!({ "version": "v2" })))),
-            Ok(ActionOp::IconContent(a)) if a.version == "v2"
+            parse("icon", Some(Value::Null)),
+            Ok(ActionOp::Icon { arguments: a }) if a.parameters.is_empty()
+        ));
+        assert!(matches!(
+            parse("icon.content", Some(json!({ "version": "v2" }))),
+            Ok(ActionOp::IconContent { arguments: a }) if a.version == "v2"
         ));
     }
 
     #[test]
     fn bad_input_is_named() {
-        let e = ActionOp::parse(&call("explode", None)).err().unwrap();
-        assert_eq!(e.code, codes::CAPABILITY_UNSUPPORTED);
-        assert_eq!(e.details.unwrap()["operation"], "explode");
+        // An unknown operation, with or without arguments, is for the registry to refuse.
+        assert!(matches!(parse("explode", None), Ok(ActionOp::Unsupported)));
+        assert!(matches!(
+            parse("explode", Some(json!({ "x": [1] }))),
+            Ok(ActionOp::Unsupported)
+        ));
 
-        let e = ActionOp::parse(&call("execute", Some(json!({ "parameters": 3 }))))
-            .err()
-            .unwrap();
+        let e = parse("execute", Some(json!({ "parameters": 3 }))).unwrap_err();
         assert_eq!(e.code, codes::INVALID_PAYLOAD);
         assert!(e.message.contains("actions/execute"));
     }

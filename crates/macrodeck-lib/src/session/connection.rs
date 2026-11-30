@@ -27,7 +27,8 @@ use super::bootstrap::Session;
 use super::invocations::Request;
 use crate::bus::{RuntimeMsg, SessionEvent};
 use crate::md_protocol::wire::{
-    self, Envelope, Frame, Incoming, Invocation, Limits, ProtocolError, codes,
+    self, Envelope, Frame, HostMessage, Incoming, Invocation, Limits, PluginMessage, ProtocolError,
+    codes,
 };
 /// How long a read waits before the loop turns to its other duties. Bounds how long a
 /// queued outbound message waits to be written.
@@ -133,7 +134,7 @@ fn handshake(
     ws.send(Message::text(hello.to_json()))?;
 
     let deadline = Instant::now() + s.limits.handshake;
-    let welcome: Envelope = loop {
+    let welcome: Envelope<HostMessage> = loop {
         if Instant::now() >= deadline {
             anyhow::bail!("handshake timed out");
         }
@@ -153,17 +154,14 @@ fn handshake(
             SocketEnd::Stop
         }));
     }
-    if welcome.ty != "session.welcome"
-        || welcome.correlation_id.as_deref() != Some(hello.id.as_str())
-    {
-        anyhow::bail!("expected session.welcome, got {}", welcome.ty);
+    match welcome.message {
+        HostMessage::SessionWelcome { payload }
+            if welcome.correlation_id.as_deref() == Some(hello.id.as_str()) =>
+        {
+            Ok(Ok(payload.resumed))
+        }
+        other => anyhow::bail!("expected the session.welcome to our hello, got {other:?}"),
     }
-    let resumed = welcome
-        .payload
-        .as_ref()
-        .and_then(|p| p["resumed"].as_bool())
-        .unwrap_or(false);
-    Ok(Ok(resumed))
 }
 
 enum Read {
@@ -262,7 +260,7 @@ impl Connection<'_> {
         end
     }
 
-    fn send(&self, env: Envelope) {
+    fn send(&self, env: Envelope<PluginMessage>) {
         let _ = self.out_tx.send(env.to_frame());
     }
 
@@ -330,7 +328,7 @@ impl Connection<'_> {
 
     /// Parse one frame and route it.
     fn receive(&mut self, text: &str) -> Option<SocketEnd> {
-        let env: Envelope = match serde_json::from_str(text) {
+        let env: Envelope<HostMessage> = match serde_json::from_str(text) {
             Ok(e) => e,
             Err(e) => {
                 self.send(Envelope::malformed(&e.to_string()));
@@ -339,7 +337,7 @@ impl Connection<'_> {
         };
         match Incoming::from(env) {
             Incoming::Ping { id } => self.send(Envelope::pong(&id)),
-            Incoming::Noted { ty } => tracing::debug!(%ty, "noted"),
+            Incoming::Noted(message) => tracing::debug!(?message, "noted"),
             Incoming::Goodbye => {
                 tracing::info!("host said goodbye");
                 return Some(SocketEnd::Stop);

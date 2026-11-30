@@ -5,12 +5,14 @@ use std::sync::Arc;
 
 use crate::actions::Action;
 use crate::hooks::AppHooks;
+use crate::variables::VariableProvider;
 
-/// The assembled plugin: actions, adapters, hooks, and extensions.
+/// The assembled plugin: actions, variables, adapters, hooks, and extensions.
 pub struct Plugin {
     pub(crate) name: Option<String>,
     pub(crate) version: String,
     pub(crate) actions: Vec<Arc<dyn Action>>,
+    pub(crate) variables: Vec<Arc<dyn VariableProvider>>,
     pub(crate) adapters: Vec<Arc<dyn Adapter + Send + Sync>>,
     pub(crate) exts: Extensions,
     pub(crate) hooks: AppHooks,
@@ -22,6 +24,7 @@ impl Default for Plugin {
             name: None,
             version: "0.0.0".into(),
             actions: vec![],
+            variables: vec![],
             adapters: vec![],
             exts: Extensions::new(),
             hooks: AppHooks::new(),
@@ -51,6 +54,19 @@ impl Plugin {
     /// Add an action you already hold in an Arc (chainable).
     pub fn add_action_arc(mut self, a: Arc<dyn Action>) -> Self {
         self.actions.push(a);
+        self
+    }
+
+    /// Add a variable provider (chainable). Several may be added; their variables are
+    /// offered together.
+    pub fn add_variables<P: VariableProvider>(mut self, provider: P) -> Self {
+        self.variables.push(Arc::new(provider));
+        self
+    }
+
+    /// Add a variable provider you already hold in an Arc (chainable).
+    pub fn add_variables_arc(mut self, provider: Arc<dyn VariableProvider>) -> Self {
+        self.variables.push(provider);
         self
     }
 

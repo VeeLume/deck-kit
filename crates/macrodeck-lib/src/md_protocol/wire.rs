@@ -1,9 +1,25 @@
 //! Wire types for the Macro Deck 3 plugin protocol (family `macrodeck.plugin.v1`).
-//! Only the subset this crate uses; the authoritative shapes are the host's
-//! asyncapi.yaml / openapi.yaml.
+//!
+//! Only the subset this crate uses. The authoritative shapes are the host's
+//! `asyncapi.yaml` (envelopes and payloads) and `openapi.yaml` (the HTTP bootstrap); a copy
+//! of both lives in `spec/`, and the drift tests (`wire/drift_tests.rs`) check these
+//! types against them, as the host's own protocol project does for its C# contracts.
+//!
+//! Every message is an [`Envelope`] around a typed message: [`PluginMessage`] for what the
+//! plugin sends, [`HostMessage`] for what it receives. serde maps the `type` string to a
+//! variant and the `payload` to that variant's struct, so no code outside these types reads
+//! message types or payload fields by name.
 
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+mod messages;
+
+#[cfg(test)]
+mod drift_tests;
+
+pub use messages::*;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -15,36 +31,354 @@ pub fn new_id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
-/// The types that keep flowing while the peer has sent `flow.pause`: they drain its queue
-/// instead of growing it. `host.invoke` and `host.cancel` are among them because a handler
-/// blocked on a `host.result` would otherwise live-lock.
-const EXEMPT_WHILE_PAUSED: &[&str] = &[
-    "capability.result",
-    "capability.declare.ack",
-    "asset.ack",
-    "host.asset.ack",
-    "host.result",
-    "session.ping",
-    "session.pong",
-    "session.goodbye",
-    "flow.pause",
-    "flow.resume",
-    "capability.cancel",
-    "protocol.error",
-    "host.invoke",
-    "host.cancel",
-];
-
-pub fn exempt_while_paused(ty: &str) -> bool {
-    EXEMPT_WHILE_PAUSED.contains(&ty)
-}
-
 /// One serialized message on its way to the host, with what backpressure needs to know.
 #[derive(Debug, Clone)]
 pub struct Frame {
     pub text: String,
     /// Sent even while the host has paused the plugin.
     pub exempt: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Envelope
+// ---------------------------------------------------------------------------
+
+/// The protocol envelope (`ProtocolEnvelope`) around one message. `M` carries `type` and
+/// `payload`: [`PluginMessage`] outbound, [`HostMessage`] inbound.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Envelope<M> {
+    #[serde(flatten)]
+    pub message: M,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ProtocolError>,
+}
+
+impl Envelope<PluginMessage> {
+    pub fn new(message: PluginMessage) -> Self {
+        Self {
+            message,
+            id: new_id(),
+            correlation_id: None,
+            protocol_version: None,
+            deadline_ms: None,
+            idempotency_key: None,
+            error: None,
+        }
+    }
+
+    pub fn reply(message: PluginMessage, to: &str) -> Self {
+        let mut e = Self::new(message);
+        e.correlation_id = Some(to.to_string());
+        e
+    }
+
+    pub fn error_reply(message: PluginMessage, to: Option<&str>, err: ProtocolError) -> Self {
+        let mut e = Self::new(message);
+        e.correlation_id = to.map(str::to_string);
+        e.error = Some(err);
+        e
+    }
+
+    // ---- what the plugin sends ------------------------------------------
+
+    pub fn hello(session_id: &str, version: i32, resume: bool, instance_id: Option<&str>) -> Self {
+        let mut e = Self::new(PluginMessage::SessionHello {
+            payload: SessionHelloPayload {
+                protocol_version: version,
+                session_id: session_id.to_string(),
+                resume_session_id: resume.then(|| session_id.to_string()),
+                instance_id: instance_id.map(str::to_string),
+            },
+        });
+        e.protocol_version = Some(version);
+        e
+    }
+
+    pub fn ping() -> Self {
+        Self::new(PluginMessage::SessionPing)
+    }
+
+    pub fn pong(to: &str) -> Self {
+        Self::reply(PluginMessage::SessionPong, to)
+    }
+
+    pub fn goodbye(reason: &str) -> Self {
+        Self::new(PluginMessage::SessionGoodbye {
+            payload: ReasonPayload::new(reason),
+        })
+    }
+
+    /// Ask the host to stop sending non-exempt types (its invocations) for now.
+    pub fn flow_pause(reason: &str) -> Self {
+        Self::new(PluginMessage::FlowPause {
+            payload: BackpressurePayload::new(reason),
+        })
+    }
+
+    pub fn flow_resume(reason: &str) -> Self {
+        Self::new(PluginMessage::FlowResume {
+            payload: BackpressurePayload::new(reason),
+        })
+    }
+
+    /// A complete declaration (it replaces what the session knows; not a delta).
+    pub fn declare(capabilities: &[DeclaredCapability]) -> Self {
+        Self::new(PluginMessage::CapabilityDeclare {
+            payload: CapabilityDeclarePayload {
+                capabilities: capabilities.to_vec(),
+            },
+        })
+    }
+
+    /// The answer to a `capability.invoke`: its data, or the error on the envelope.
+    pub fn capability_result(
+        to: &str,
+        protocol_version: Option<i32>,
+        outcome: Result<Value, ProtocolError>,
+    ) -> Self {
+        match outcome {
+            Ok(data) => {
+                let mut e = Self::reply(
+                    PluginMessage::CapabilityResult {
+                        payload: Some(DataPayload { data }),
+                    },
+                    to,
+                );
+                e.protocol_version = protocol_version;
+                e
+            }
+            Err(err) => Self::error_reply(
+                PluginMessage::CapabilityResult { payload: None },
+                Some(to),
+                err,
+            ),
+        }
+    }
+
+    pub fn unknown_type(to: &str) -> Self {
+        Self::error_reply(
+            PluginMessage::ProtocolError,
+            Some(to),
+            ProtocolError::new(
+                codes::UNKNOWN_MESSAGE_TYPE,
+                "The message type is not recognised.",
+            ),
+        )
+    }
+
+    pub fn malformed(detail: &str) -> Self {
+        Self::error_reply(
+            PluginMessage::ProtocolError,
+            None,
+            ProtocolError::new(
+                codes::MALFORMED_ENVELOPE,
+                &format!("The message envelope could not be parsed. ({detail})"),
+            ),
+        )
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("envelope serializes")
+    }
+
+    pub fn to_frame(&self) -> Frame {
+        Frame {
+            text: self.to_json(),
+            exempt: self.message.exempt_while_paused(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Errors and protocol constants
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProtocolError {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<HashMap<String, String>>,
+    #[serde(default)]
+    pub retryable: bool,
+}
+
+impl ProtocolError {
+    pub fn new(code: &str, message: &str) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            details: None,
+            retryable: false,
+        }
+    }
+
+    /// Cut the message to `max` characters (`maxErrorMessageLength`), on a char boundary.
+    pub(crate) fn truncate_message(&mut self, max: usize) {
+        if let Some((at, _)) = self.message.char_indices().nth(max) {
+            self.message.truncate(at);
+        }
+    }
+
+    /// No capability serves this kind, or the kind has no such operation.
+    pub fn unsupported(kind: &str, operation: &str) -> Self {
+        Self {
+            code: codes::CAPABILITY_UNSUPPORTED.into(),
+            message: "The capability kind is not supported.".into(),
+            details: Some(HashMap::from([
+                ("kind".into(), kind.to_string()),
+                ("operation".into(), operation.to_string()),
+            ])),
+            retryable: false,
+        }
+    }
+}
+
+impl std::fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+impl std::error::Error for ProtocolError {}
+
+/// The protocol's error codes this crate sends or reacts to (`x-macrodeck-error-codes`).
+pub mod codes {
+    pub const UNKNOWN_MESSAGE_TYPE: &str = "UNKNOWN_MESSAGE_TYPE";
+    pub const MALFORMED_ENVELOPE: &str = "MALFORMED_ENVELOPE";
+    pub const INVALID_PAYLOAD: &str = "INVALID_PAYLOAD";
+    pub const SESSION_NOT_RESUMABLE: &str = "SESSION_NOT_RESUMABLE";
+    pub const CAPABILITY_UNSUPPORTED: &str = "CAPABILITY_UNSUPPORTED";
+    pub const CAPABILITY_UNAVAILABLE: &str = "CAPABILITY_UNAVAILABLE";
+    pub const TIMEOUT: &str = "TIMEOUT";
+    pub const CANCELLED: &str = "CANCELLED";
+    pub const INTERNAL_ERROR: &str = "INTERNAL_ERROR";
+    pub const ASSET_TOO_LARGE: &str = "ASSET_TOO_LARGE";
+    pub const PAYLOAD_TOO_LARGE: &str = "PAYLOAD_TOO_LARGE";
+    pub const DUPLICATE_IDEMPOTENCY_KEY: &str = "DUPLICATE_IDEMPOTENCY_KEY";
+
+    #[cfg(test)]
+    pub(crate) const ALL: &[&str] = &[
+        UNKNOWN_MESSAGE_TYPE,
+        MALFORMED_ENVELOPE,
+        INVALID_PAYLOAD,
+        SESSION_NOT_RESUMABLE,
+        CAPABILITY_UNSUPPORTED,
+        CAPABILITY_UNAVAILABLE,
+        TIMEOUT,
+        CANCELLED,
+        INTERNAL_ERROR,
+        ASSET_TOO_LARGE,
+        PAYLOAD_TOO_LARGE,
+        DUPLICATE_IDEMPOTENCY_KEY,
+    ];
+}
+
+/// WebSocket close codes the protocol reserves (`x-macrodeck-close-codes`), and what a
+/// plugin does on each.
+pub mod close {
+    pub const QUEUE_OVERFLOW: u16 = 1013; // reconnect
+    pub const SESSION_REPLACED: u16 = 4000; // stop
+    pub const VERSION_UNSUPPORTED: u16 = 4001; // stop
+    pub const SESSION_EXPIRED: u16 = 4002; // new session
+    pub const AUTH_FAILED: u16 = 4003; // new session (bounded)
+    pub const SUPERVISOR_STOP: u16 = 4004; // stop, nothing failed
+    pub const CAPABILITIES_REJECTED: u16 = 4005; // stop, terminal
+}
+
+// ---------------------------------------------------------------------------
+// HTTP bootstrap (openapi.yaml)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionRange {
+    pub minimum: i32,
+    pub maximum: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeclaredCapability {
+    pub kind: String,
+    pub local_id: String,
+    pub version_range: VersionRange,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
+/// `PluginSessionRequest`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRequest {
+    pub requested_version: VersionRange,
+    pub capabilities: Vec<DeclaredCapability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdk: Option<SdkUsage>,
+}
+
+/// `PluginSdkUsage`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SdkUsage {
+    pub sdk_version: String,
+    pub deprecated_apis: Vec<String>,
+}
+
+/// `PluginSessionResponse`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionResponse {
+    pub session_id: String,
+    pub session_token: String,
+    pub negotiated_version: i32,
+    #[serde(default)]
+    pub capabilities: Vec<CapabilityNegotiationResult>,
+    #[serde(default, deserialize_with = "or_default")]
+    pub limits: LimitsDescriptor,
+    #[serde(default, deserialize_with = "or_default")]
+    pub timeouts: TimeoutsDescriptor,
+}
+
+/// `PluginProtocolLimitsDescriptor`, the fields this crate uses. All optional: a host may
+/// leave one out, and a missing or zero value keeps the documented default.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LimitsDescriptor {
+    pub max_message_bytes: Option<u64>,
+    pub max_asset_bytes: Option<u64>,
+    pub max_asset_chunk_bytes: Option<u64>,
+    pub queue_high_watermark: Option<u64>,
+    pub queue_low_watermark: Option<u64>,
+    pub max_idempotency_key_length: Option<u64>,
+    pub max_error_message_length: Option<u64>,
+}
+
+/// `PluginProtocolTimeoutsDescriptor`: .NET TimeSpans in their "c" format.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TimeoutsDescriptor {
+    pub handshake: Option<String>,
+    pub default_request: Option<String>,
+    pub capability_invoke: Option<String>,
+    pub asset_upload: Option<String>,
+    pub keep_alive_interval: Option<String>,
+    pub keep_alive_timeout: Option<String>,
+    pub session_resume_window: Option<String>,
 }
 
 /// The limits and timeouts the session response advertises (`limits`, `timeouts`). The
@@ -92,40 +426,39 @@ impl Default for Limits {
 }
 
 impl Limits {
-    /// Read the session response's `limits` (integers) and `timeouts` (.NET TimeSpans).
-    /// A missing, zero or unreadable value keeps its default.
-    pub fn from_response(limits: &Value, timeouts: &Value) -> Self {
+    /// The session response's limits and timeouts over the defaults. A missing, zero or
+    /// unreadable value keeps its default.
+    pub fn from_response(limits: &LimitsDescriptor, timeouts: &TimeoutsDescriptor) -> Self {
         let d = Self::default();
-        let size = |key: &str, default: usize| {
-            limits[key]
-                .as_u64()
-                .filter(|&n| n > 0)
-                .map_or(default, |n| n as usize)
+        let size =
+            |v: Option<u64>, default: usize| v.filter(|&n| n > 0).map_or(default, |n| n as usize);
+        let any_time = |v: &Option<String>| v.as_deref().and_then(parse_timespan);
+        let time = |v: &Option<String>, default: Duration| {
+            any_time(v).filter(|t| !t.is_zero()).unwrap_or(default)
         };
-        let any_time = |key: &str| timeouts[key].as_str().and_then(parse_timespan);
-        let time = |key: &str, default: Duration| {
-            any_time(key).filter(|t| !t.is_zero()).unwrap_or(default)
-        };
-        let high = size("queueHighWatermark", d.queue_high_watermark);
+        let high = size(limits.queue_high_watermark, d.queue_high_watermark);
         Self {
-            max_message_bytes: size("maxMessageBytes", d.max_message_bytes),
-            max_asset_bytes: size("maxAssetBytes", d.max_asset_bytes),
-            max_asset_chunk_bytes: size("maxAssetChunkBytes", d.max_asset_chunk_bytes),
+            max_message_bytes: size(limits.max_message_bytes, d.max_message_bytes),
+            max_asset_bytes: size(limits.max_asset_bytes, d.max_asset_bytes),
+            max_asset_chunk_bytes: size(limits.max_asset_chunk_bytes, d.max_asset_chunk_bytes),
             queue_high_watermark: high,
-            queue_low_watermark: size("queueLowWatermark", d.queue_low_watermark).min(high),
+            queue_low_watermark: size(limits.queue_low_watermark, d.queue_low_watermark).min(high),
             max_idempotency_key_length: size(
-                "maxIdempotencyKeyLength",
+                limits.max_idempotency_key_length,
                 d.max_idempotency_key_length,
             ),
-            max_error_message_length: size("maxErrorMessageLength", d.max_error_message_length),
-            handshake: time("handshake", d.handshake),
-            default_request: time("defaultRequest", d.default_request),
-            capability_invoke: time("capabilityInvoke", d.capability_invoke),
-            asset_upload: time("assetUpload", d.asset_upload),
-            keep_alive_interval: time("keepAliveInterval", d.keep_alive_interval),
-            keep_alive_timeout: time("keepAliveTimeout", d.keep_alive_timeout),
+            max_error_message_length: size(
+                limits.max_error_message_length,
+                d.max_error_message_length,
+            ),
+            handshake: time(&timeouts.handshake, d.handshake),
+            default_request: time(&timeouts.default_request, d.default_request),
+            capability_invoke: time(&timeouts.capability_invoke, d.capability_invoke),
+            asset_upload: time(&timeouts.asset_upload, d.asset_upload),
+            keep_alive_interval: time(&timeouts.keep_alive_interval, d.keep_alive_interval),
+            keep_alive_timeout: time(&timeouts.keep_alive_timeout, d.keep_alive_timeout),
             // Zero is meaningful here: the host does not resume, so every drop starts over.
-            session_resume_window: any_time("sessionResumeWindow")
+            session_resume_window: any_time(&timeouts.session_resume_window)
                 .unwrap_or(d.session_resume_window),
         }
     }
@@ -145,500 +478,66 @@ pub(crate) fn parse_timespan(s: &str) -> Option<Duration> {
     Some(Duration::from_secs(days * 86_400 + h * 3600 + m * 60) + Duration::from_secs_f64(sec))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Envelope {
-    #[serde(rename = "type")]
-    pub ty: String,
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub correlation_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub protocol_version: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deadline_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub idempotency_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<ProtocolError>,
-}
-
-impl Envelope {
-    pub fn new(ty: &str, payload: Option<Value>) -> Self {
-        Self {
-            ty: ty.to_string(),
-            id: new_id(),
-            correlation_id: None,
-            protocol_version: None,
-            deadline_ms: None,
-            idempotency_key: None,
-            payload,
-            error: None,
-        }
-    }
-
-    pub fn reply(ty: &str, to: &str, payload: Option<Value>) -> Self {
-        let mut e = Self::new(ty, payload);
-        e.correlation_id = Some(to.to_string());
-        e
-    }
-
-    pub fn error_reply(ty: &str, to: Option<&str>, err: ProtocolError) -> Self {
-        let mut e = Self::new(ty, None);
-        e.correlation_id = to.map(str::to_string);
-        e.error = Some(err);
-        e
-    }
-
-    // ---- what the plugin sends ------------------------------------------
-
-    pub fn hello(session_id: &str, version: i32, resume: bool, instance_id: Option<&str>) -> Self {
-        let mut payload = json!({ "protocolVersion": version, "sessionId": session_id });
-        if resume {
-            payload["resumeSessionId"] = json!(session_id);
-        }
-        if let Some(i) = instance_id {
-            payload["instanceId"] = json!(i);
-        }
-        let mut e = Self::new("session.hello", Some(payload));
-        e.protocol_version = Some(version);
-        e
-    }
-
-    pub fn ping() -> Self {
-        Self::new("session.ping", None)
-    }
-
-    pub fn pong(to: &str) -> Self {
-        Self::reply("session.pong", to, None)
-    }
-
-    pub fn goodbye(reason: &str) -> Self {
-        Self::new("session.goodbye", Some(json!({ "reason": reason })))
-    }
-
-    /// Ask the host to stop sending non-exempt types (its invocations) for now.
-    pub fn flow_pause(reason: &str) -> Self {
-        Self::new("flow.pause", Some(json!({ "reason": reason })))
-    }
-
-    pub fn flow_resume(reason: &str) -> Self {
-        Self::new("flow.resume", Some(json!({ "reason": reason })))
-    }
-
-    /// A complete declaration (it replaces what the session knows; not a delta).
-    pub fn declare(capabilities: &[DeclaredCapability]) -> Self {
-        Self::new(
-            "capability.declare",
-            Some(json!({ "capabilities": capabilities })),
-        )
-    }
-
-    /// The answer to a `capability.invoke`: its data, or the error on the envelope.
-    pub fn capability_result(
-        to: &str,
-        protocol_version: Option<i32>,
-        outcome: Result<Value, ProtocolError>,
-    ) -> Self {
-        match outcome {
-            Ok(data) => {
-                let mut e = Self::reply("capability.result", to, Some(json!({ "data": data })));
-                e.protocol_version = protocol_version;
-                e
-            }
-            Err(err) => Self::error_reply("capability.result", Some(to), err),
-        }
-    }
-
-    pub fn unknown_type(to: &str) -> Self {
-        Self::error_reply(
-            "protocol.error",
-            Some(to),
-            ProtocolError::new(
-                codes::UNKNOWN_MESSAGE_TYPE,
-                "The message type is not recognised.",
-            ),
-        )
-    }
-
-    pub fn malformed(detail: &str) -> Self {
-        Self::error_reply(
-            "protocol.error",
-            None,
-            ProtocolError::new(
-                codes::MALFORMED_ENVELOPE,
-                &format!("The message envelope could not be parsed. ({detail})"),
-            ),
-        )
-    }
-
-    pub fn to_json(&self) -> String {
-        serde_json::to_string(self).expect("envelope serializes")
-    }
-
-    pub fn to_frame(&self) -> Frame {
-        Frame {
-            text: self.to_json(),
-            exempt: exempt_while_paused(&self.ty),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProtocolError {
-    pub code: String,
-    pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub details: Option<HashMap<String, String>>,
-    #[serde(default)]
-    pub retryable: bool,
-}
-
-impl ProtocolError {
-    pub fn new(code: &str, message: &str) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-            details: None,
-            retryable: false,
-        }
-    }
-
-    /// Cut the message to `max` characters (`maxErrorMessageLength`), on a char boundary.
-    pub(crate) fn truncate_message(&mut self, max: usize) {
-        if let Some((at, _)) = self.message.char_indices().nth(max) {
-            self.message.truncate(at);
-        }
-    }
-}
-
-impl ProtocolError {
-    /// No capability serves this kind, or the kind has no such operation.
-    pub fn unsupported(kind: &str, operation: &str) -> Self {
-        Self {
-            code: codes::CAPABILITY_UNSUPPORTED.into(),
-            message: "The capability kind is not supported.".into(),
-            details: Some(HashMap::from([
-                ("kind".into(), kind.to_string()),
-                ("operation".into(), operation.to_string()),
-            ])),
-            retryable: false,
-        }
-    }
-}
-
-impl std::fmt::Display for ProtocolError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
-    }
-}
-impl std::error::Error for ProtocolError {}
-
-pub mod codes {
-    pub const UNKNOWN_MESSAGE_TYPE: &str = "UNKNOWN_MESSAGE_TYPE";
-    pub const MALFORMED_ENVELOPE: &str = "MALFORMED_ENVELOPE";
-    pub const INVALID_PAYLOAD: &str = "INVALID_PAYLOAD";
-    pub const SESSION_NOT_RESUMABLE: &str = "SESSION_NOT_RESUMABLE";
-    pub const CAPABILITY_UNSUPPORTED: &str = "CAPABILITY_UNSUPPORTED";
-    pub const CAPABILITY_UNAVAILABLE: &str = "CAPABILITY_UNAVAILABLE";
-    pub const TIMEOUT: &str = "TIMEOUT";
-    pub const CANCELLED: &str = "CANCELLED";
-    pub const INTERNAL_ERROR: &str = "INTERNAL_ERROR";
-    pub const ASSET_TOO_LARGE: &str = "ASSET_TOO_LARGE";
-    pub const PAYLOAD_TOO_LARGE: &str = "PAYLOAD_TOO_LARGE";
-    pub const DUPLICATE_IDEMPOTENCY_KEY: &str = "DUPLICATE_IDEMPOTENCY_KEY";
-}
-
-/// WebSocket close codes the protocol reserves, and what a plugin does on each.
-pub mod close {
-    pub const QUEUE_OVERFLOW: u16 = 1013; // reconnect
-    pub const SESSION_REPLACED: u16 = 4000; // stop
-    pub const VERSION_UNSUPPORTED: u16 = 4001; // stop
-    pub const SESSION_EXPIRED: u16 = 4002; // new session
-    pub const AUTH_FAILED: u16 = 4003; // new session (bounded)
-    pub const SUPERVISOR_STOP: u16 = 4004; // stop, nothing failed
-    pub const CAPABILITIES_REJECTED: u16 = 4005; // stop, terminal
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VersionRange {
-    pub minimum: i32,
-    pub maximum: i32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeclaredCapability {
-    pub kind: String,
-    pub local_id: String,
-    pub version_range: VersionRange,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionRequest {
-    pub requested_version: VersionRange,
-    pub capabilities: Vec<DeclaredCapability>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub declared_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub declared_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sdk: Option<Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionResponse {
-    pub session_id: String,
-    pub session_token: String,
-    pub negotiated_version: i32,
-    #[serde(default)]
-    pub capabilities: Vec<Value>,
-    #[serde(default)]
-    pub limits: Value,
-    #[serde(default)]
-    pub timeouts: Value,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CapabilityInvoke {
-    pub kind: String,
-    pub local_id: String,
-    pub operation: String,
-    #[serde(default)]
-    pub arguments: Option<Value>,
-}
-
 // ---------------------------------------------------------------------------
-// What the host sends
+// serde helpers for payloads
 // ---------------------------------------------------------------------------
 
-/// A `capability.invoke`, with the envelope fields its answer needs.
-pub struct Invocation {
-    pub id: String,
-    pub protocol_version: Option<i32>,
-    /// From the envelope's `deadlineMs`; `None` takes the session's `capabilityInvoke`.
-    pub timeout: Option<Duration>,
-    /// From the envelope: a retry of an earlier invocation carries the same key.
-    pub idempotency_key: Option<String>,
-    /// The payload, or why it could not be read.
-    pub call: Result<CapabilityInvoke, ProtocolError>,
+/// A field that may be absent, `null` or a value: the first two read as the default.
+/// Use with `#[serde(default, deserialize_with = "or_default")]`.
+pub(crate) fn or_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
-/// A host → plugin message, classified. The session routes on this instead of on type
-/// strings and raw JSON.
-pub enum Incoming {
-    Ping {
-        id: String,
-    },
-    /// Understood, nothing to do (`session.pong`, a late `session.welcome`).
-    Noted {
-        ty: String,
-    },
-    Goodbye,
-    /// The host's queue is filling: hold back non-exempt types, until `flow.resume` or
-    /// `resume_after` has passed (which makes a lost `flow.resume` cost a delay, not a hang).
-    FlowPause {
-        resume_after: Option<Duration>,
-    },
-    FlowResume,
-    DeclareAck {
-        accepted: usize,
-    },
-    /// A `host.state` push for one host API.
-    HostState {
-        api: String,
-        data: Value,
-    },
-    /// The answer to something the plugin sent: `host.result`, `asset.ack`, or a
-    /// `protocol.error` correlated to it.
-    Reply {
-        to: String,
-        result: Result<Value, ProtocolError>,
-    },
-    /// A `protocol.error` not tied to a request.
-    HostError(ProtocolError),
-    /// `capability.cancel` for the invocation `target`.
-    Cancel {
-        target: String,
-    },
-    Invoke(Invocation),
-    Unknown {
-        id: String,
-    },
-}
-
-impl From<Envelope> for Incoming {
-    fn from(env: Envelope) -> Self {
-        let Envelope {
-            ty,
-            id,
-            correlation_id,
-            protocol_version,
-            deadline_ms,
-            idempotency_key,
-            payload,
-            error,
-        } = env;
-        let payload = payload.unwrap_or(Value::Null);
-        let take = |mut v: Value, key: &str| v.get_mut(key).map(Value::take).unwrap_or(Value::Null);
-
-        match (ty.as_str(), correlation_id) {
-            ("session.ping", _) => Self::Ping { id },
-            ("session.pong" | "session.welcome", _) => Self::Noted { ty },
-            ("flow.pause", _) => Self::FlowPause {
-                resume_after: payload["resumeAfterMs"]
-                    .as_u64()
-                    .filter(|&ms| ms > 0)
-                    .map(Duration::from_millis),
-            },
-            ("flow.resume", _) => Self::FlowResume,
-            ("session.goodbye", _) => Self::Goodbye,
-            ("capability.declare.ack", _) => Self::DeclareAck {
-                accepted: payload["capabilities"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter(|c| c["accepted"].as_bool() == Some(true))
-                            .count()
-                    })
-                    .unwrap_or(0),
-            },
-            ("host.state", _) => Self::HostState {
-                api: payload["api"].as_str().unwrap_or_default().to_string(),
-                data: take(payload, "data"),
-            },
-            ("host.result" | "protocol.error", Some(to)) => Self::Reply {
-                to,
-                result: match error {
-                    Some(e) => Err(e),
-                    None => Ok(take(payload, "data")),
-                },
-            },
-            ("asset.ack", Some(to)) => Self::Reply {
-                to,
-                result: match error {
-                    Some(e) => Err(e),
-                    None => Ok(payload),
-                },
-            },
-            ("protocol.error", None) => Self::HostError(
-                error.unwrap_or_else(|| ProtocolError::new(codes::INTERNAL_ERROR, "no detail")),
-            ),
-            ("capability.cancel", Some(target)) => Self::Cancel { target },
-            ("capability.cancel", None) => Self::Noted { ty },
-            ("capability.invoke", _) => Self::Invoke(Invocation {
-                id,
-                protocol_version,
-                timeout: deadline_ms.map(Duration::from_millis),
-                idempotency_key,
-                call: if payload.is_null() {
-                    Err(ProtocolError::new(
-                        codes::INVALID_PAYLOAD,
-                        "missing payload",
-                    ))
-                } else {
-                    serde_json::from_value(payload)
-                        .map_err(|e| ProtocolError::new(codes::INVALID_PAYLOAD, &e.to_string()))
-                },
-            }),
-            _ => Self::Unknown { id },
-        }
+/// A field whose shape errors belong to the message rather than to the envelope: an
+/// unreadable value becomes an `INVALID_PAYLOAD` error the handler answers with, instead
+/// of failing the whole envelope.
+pub(crate) fn checked<'de, D, T>(d: D) -> Result<Result<T, ProtocolError>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let v = Value::deserialize(d)?;
+    if v.is_null() {
+        return Ok(missing_payload());
     }
+    Ok(serde_json::from_value(v)
+        .map_err(|e| ProtocolError::new(codes::INVALID_PAYLOAD, &e.to_string())))
+}
+
+/// The default of a [`checked`] field the message left out.
+pub(crate) fn missing_payload<T>() -> Result<T, ProtocolError> {
+    Err(ProtocolError::new(
+        codes::INVALID_PAYLOAD,
+        "missing payload",
+    ))
+}
+
+/// Serialize a result DTO into the `data` of a capability result.
+pub(crate) fn to_data<T: Serialize>(dto: &T) -> Value {
+    serde_json::to_value(dto).expect("wire DTOs serialize")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
-    fn incoming(v: Value) -> Incoming {
-        Incoming::from(serde_json::from_value::<Envelope>(v).unwrap())
-    }
-
-    #[test]
-    fn classifies_replies_by_correlation() {
-        let r = incoming(
-            json!({"type":"host.result","id":"1","correlationId":"c","payload":{"data":{"x":1}}}),
-        );
-        assert!(matches!(r, Incoming::Reply { to, result: Ok(v) } if to == "c" && v["x"] == 1));
-
-        // An ack carries its fields on the payload itself.
-        let r = incoming(
-            json!({"type":"asset.ack","id":"1","correlationId":"c","payload":{"accepted":true}}),
-        );
-        assert!(matches!(r, Incoming::Reply { result: Ok(v), .. } if v["accepted"] == true));
-
-        let e = json!({"code":"TIMEOUT","message":"m"});
-        let r = incoming(json!({"type":"protocol.error","id":"1","correlationId":"c","error":e}));
-        assert!(matches!(r, Incoming::Reply { result: Err(e), .. } if e.code == "TIMEOUT"));
-        let r = incoming(json!({"type":"protocol.error","id":"1","error":e}));
-        assert!(matches!(r, Incoming::HostError(e) if e.code == "TIMEOUT"));
-    }
-
-    #[test]
-    fn reads_an_invocation_with_its_deadline() {
-        let r = incoming(json!({
-            "type":"capability.invoke","id":"i","protocolVersion":3,"deadlineMs":300,
-            "payload":{"kind":"actions","localId":"wait","operation":"execute","arguments":{"parameters":{}}}
-        }));
-        let Incoming::Invoke(inv) = r else {
-            panic!("an invocation")
-        };
-        assert_eq!((inv.id.as_str(), inv.protocol_version), ("i", Some(3)));
-        assert_eq!(inv.timeout, Some(Duration::from_millis(300)));
-        assert!(inv.idempotency_key.is_none());
-        let call = inv.call.unwrap();
-        assert_eq!(
-            (call.kind.as_str(), call.operation.as_str()),
-            ("actions", "execute")
-        );
-
-        let r = incoming(json!({"type":"capability.invoke","id":"i","payload":{"kind":"actions"}}));
-        assert!(
-            matches!(r, Incoming::Invoke(Invocation { call: Err(e), .. }) if e.code == "INVALID_PAYLOAD")
-        );
-
-        let r = incoming(json!({
-            "type":"capability.invoke","id":"i","idempotencyKey":"k1",
-            "payload":{"kind":"actions","localId":"a","operation":"execute"}
-        }));
-        assert!(
-            matches!(r, Incoming::Invoke(Invocation { idempotency_key: Some(k), timeout: None, .. }) if k == "k1")
-        );
-    }
-
-    #[test]
-    fn flow_control() {
-        let r = incoming(
-            json!({"type":"flow.pause","id":"1","payload":{"reason":"full","resumeAfterMs":500}}),
-        );
-        assert!(
-            matches!(r, Incoming::FlowPause { resume_after: Some(d) } if d == Duration::from_millis(500))
-        );
-        let r = incoming(json!({"type":"flow.pause","id":"1","payload":{"reason":"full"}}));
-        assert!(matches!(r, Incoming::FlowPause { resume_after: None }));
-        let r = incoming(json!({"type":"flow.resume","id":"1","payload":{"reason":"ok"}}));
-        assert!(matches!(r, Incoming::FlowResume));
-
-        assert!(Envelope::new("capability.result", None).to_frame().exempt);
-        assert!(Envelope::new("host.invoke", None).to_frame().exempt);
-        assert!(!Envelope::new("state.update", None).to_frame().exempt);
-        assert!(!Envelope::new("asset.chunk", None).to_frame().exempt);
+    fn limits(l: Value, t: Value) -> Limits {
+        Limits::from_response(
+            &serde_json::from_value(l).unwrap(),
+            &serde_json::from_value(t).unwrap(),
+        )
     }
 
     #[test]
     fn limits_from_the_session_response() {
-        let l = Limits::from_response(
-            &json!({"maxAssetBytes": 1024, "queueHighWatermark": 10, "queueLowWatermark": 50, "maxMessageBytes": 0}),
-            &json!({"keepAliveInterval": "00:00:05", "assetUpload": "nope",
+        let l = limits(
+            json!({"maxAssetBytes": 1024, "queueHighWatermark": 10, "queueLowWatermark": 50, "maxMessageBytes": 0}),
+            json!({"keepAliveInterval": "00:00:05", "assetUpload": "nope",
                     "keepAliveTimeout": "00:00:00", "sessionResumeWindow": "00:00:00"}),
         );
         assert_eq!(
@@ -657,8 +556,15 @@ mod tests {
         assert_eq!(l.max_message_bytes, Limits::default().max_message_bytes);
         assert_eq!(l.keep_alive_interval, Duration::from_secs(5));
         assert_eq!(l.asset_upload, Limits::default().asset_upload);
+        assert_eq!(limits(json!({}), json!({})), Limits::default());
+
+        // A response without limits or timeouts reads as all defaults.
+        let r: SessionResponse = serde_json::from_value(json!({
+            "sessionId": "s", "sessionToken": "t", "negotiatedVersion": 3, "limits": null,
+        }))
+        .unwrap();
         assert_eq!(
-            Limits::from_response(&Value::Null, &Value::Null),
+            Limits::from_response(&r.limits, &r.timeouts),
             Limits::default()
         );
     }
@@ -686,16 +592,5 @@ mod tests {
         let mut e = ProtocolError::new("X", "ok");
         e.truncate_message(3);
         assert_eq!(e.message, "ok");
-    }
-
-    #[test]
-    fn unknown_types_keep_their_id() {
-        assert!(
-            matches!(incoming(json!({"type":"bogus.thing","id":"b"})), Incoming::Unknown { id } if id == "b")
-        );
-        let r = incoming(
-            json!({"type":"capability.declare.ack","id":"1","payload":{"capabilities":[{"accepted":true},{"accepted":false}]}}),
-        );
-        assert!(matches!(r, Incoming::DeclareAck { accepted: 1 }));
     }
 }

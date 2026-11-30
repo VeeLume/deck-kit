@@ -40,6 +40,9 @@ impl Report {
     }
 }
 
+/// `log.publish` batches the plugin sent; `recv` sets them aside so checks see the rest.
+static LOGS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+
 fn id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
@@ -126,6 +129,10 @@ async fn recv(sock: &mut WebSocket, within: Duration) -> Option<Value> {
         match tokio::time::timeout(left, sock.recv()).await {
             Ok(Some(Ok(Message::Text(t)))) => {
                 let v: Value = serde_json::from_str(&t).ok()?;
+                if v["type"] == "log.publish" {
+                    LOGS.lock().unwrap().push(v);
+                    continue;
+                }
                 if v["type"] == "session.ping" {
                     let _ = send(
                         sock,
@@ -210,9 +217,22 @@ async fn main() -> anyhow::Result<()> {
             req["requestedVersion"] == json!({"minimum":1,"maximum":3}),
             req,
         );
+        let caps = req["capabilities"].as_array().cloned().unwrap_or_default();
+        let of = |kind: &str| caps.iter().filter(|c| c["kind"] == kind).count();
         r.check(
-            "session request declares four actions",
-            req["capabilities"].as_array().map(Vec::len) == Some(4),
+            "session request declares four actions and three variables",
+            of("actions") == 4 && of("variables") == 3 && caps.len() == 7,
+            req,
+        );
+        let brightness = caps
+            .iter()
+            .find(|c| c["kind"] == "variables" && c["localId"] == "brightness");
+        r.check(
+            "a variable is declared at its id, capability version 2, named by its name",
+            brightness.is_some_and(|c| {
+                c["versionRange"] == json!({"minimum":2,"maximum":2})
+                    && c["displayName"] == "hello_brightness"
+            }),
             req,
         );
     }
@@ -236,8 +256,19 @@ async fn main() -> anyhow::Result<()> {
         decl["type"] == "capability.declare",
         &decl,
     );
-    send(&mut sock, json!({"type":"capability.declare.ack","id":id(),"correlationId":decl["id"],
-        "payload":{"capabilities":[{"kind":"actions","accepted":true,"negotiatedVersion":1},{"kind":"actions","accepted":true,"negotiatedVersion":1},{"kind":"actions","accepted":true,"negotiatedVersion":1},{"kind":"actions","accepted":true,"negotiatedVersion":1}]}})).await?;
+    let acks: Vec<Value> = decl["payload"]["capabilities"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|c| json!({"kind": c["kind"], "accepted": true, "negotiatedVersion": c["versionRange"]["maximum"]}))
+        .collect();
+    send(
+        &mut sock,
+        json!({"type":"capability.declare.ack","id":id(),"correlationId":decl["id"],
+        "payload":{"capabilities":acks}}),
+    )
+    .await?;
 
     // --- capability serialization
     let inv = invoke("actions", "say-hello", "describe", json!({}));
@@ -299,6 +330,97 @@ async fn main() -> anyhow::Result<()> {
         res["correlationId"] == inv["id"]
             && res["payload"]["data"].is_object()
             && res["payload"]["data"].get("accepted").is_none(),
+        &res,
+    );
+
+    // --- variables
+    let inv = invoke("variables", "", "describe", json!({}));
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    let vars = res["payload"]["data"]["variables"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let brightness = vars
+        .iter()
+        .find(|v| v["id"] == "brightness")
+        .cloned()
+        .unwrap_or_default();
+    r.check(
+        "variables/describe lists the variables, no catalog",
+        res["correlationId"] == inv["id"]
+            && vars.len() == 3
+            && res["payload"]["data"]["declaredVariables"]
+                .as_array()
+                .map(Vec::len)
+                == Some(3)
+            && res["payload"]["data"]["supportsCatalog"] == false
+            && brightness["name"] == "hello_brightness"
+            && brightness["type"] == "Numeric"
+            && brightness["unit"] == "%"
+            && brightness["write"] == json!({"commitOnRelease": false})
+            && vars[0].get("write").is_none(),
+        &res,
+    );
+
+    let get = |local: &str| invoke("variables", local, "get", json!({}));
+    let set =
+        |local: &str, value: Value| invoke("variables", local, "set", json!({"value": value}));
+    let inv = get("greetings");
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "variables/get reads the provider (one greeting sent so far)",
+        res["correlationId"] == inv["id"]
+            && res["payload"]["data"]["value"] == json!({"kind":"number","number":1.0}),
+        &res,
+    );
+
+    send(
+        &mut sock,
+        set("brightness", json!({"kind":"number","number":250})),
+    )
+    .await?;
+    let applied = recv(&mut sock, t).await.unwrap_or_default();
+    send(&mut sock, get("brightness")).await?;
+    let read = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "variables/set applies a write; the next get is the truth (clamped)",
+        applied["payload"]["data"] == json!({"status":"Applied"})
+            && read["payload"]["data"]["value"]["number"] == 100.0
+            && read["payload"]["data"]["max"] == 100.0,
+        format!("{applied} / {read}"),
+    );
+
+    send(
+        &mut sock,
+        set("brightness", json!({"kind":"text","text":"loud"})),
+    )
+    .await?;
+    let invalid = recv(&mut sock, t).await.unwrap_or_default();
+    send(
+        &mut sock,
+        set("greetings", json!({"kind":"number","number":5})),
+    )
+    .await?;
+    let read_only = recv(&mut sock, t).await.unwrap_or_default();
+    send(&mut sock, set("nope", json!({"kind":"number","number":5}))).await?;
+    let missing = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "refused writes are statuses: InvalidValue, NotWritable, NotFound",
+        invalid["payload"]["data"]["status"] == "InvalidValue"
+            && invalid["payload"]["data"]["message"].is_string()
+            && read_only["payload"]["data"]["status"] == "NotWritable"
+            && missing["payload"]["data"]["status"] == "NotFound",
+        format!("{invalid} / {read_only} / {missing}"),
+    );
+
+    let inv = get("nope");
+    send(&mut sock, inv.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "variables/get of an unknown variable -> CAPABILITY_UNAVAILABLE",
+        res["correlationId"] == inv["id"] && res["error"]["code"] == "CAPABILITY_UNAVAILABLE",
         &res,
     );
 
@@ -709,6 +831,40 @@ async fn main() -> anyhow::Result<()> {
         res["correlationId"] == inv["id"] && res["error"]["code"] == "TIMEOUT",
         &res,
     );
+
+    // --- logs forwarded to the host
+    {
+        let batches = LOGS.lock().unwrap().clone();
+        let events: Vec<&Value> = batches
+            .iter()
+            .flat_map(|b| b["payload"]["events"].as_array().into_iter().flatten())
+            .collect();
+        let toggled = events.iter().find(|e| {
+            e["renderedMessage"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("toggled"))
+        });
+        r.check(
+            "log.publish forwards a handler's tracing event, with its fields",
+            toggled.is_some_and(|e| {
+                e["level"] == "information"
+                    && e["sourceContext"] == "hello_plugin"
+                    && e["properties"]["light"] == "kitchen"
+                    && e["timestamp"].is_string()
+            }),
+            format!("{} batches, {:?}", batches.len(), toggled),
+        );
+        r.check(
+            "log batches stay within 64 events",
+            !batches.is_empty()
+                && batches.iter().all(|b| {
+                    b["payload"]["events"]
+                        .as_array()
+                        .is_some_and(|e| e.len() <= 64)
+                }),
+            batches.len(),
+        );
+    }
 
     // --- health endpoint
     let http = reqwest::Client::new();

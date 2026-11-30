@@ -12,12 +12,17 @@
 pub mod wire;
 
 use crossbeam_channel::{Sender, bounded};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use wire::{Envelope, Frame, Limits, ProtocolError, codes};
+use wire::{
+    AssetBeginPayload, AssetChunkPayload, AssetCommitPayload, Envelope, Frame, HostInvokePayload,
+    Limits, LogEventDto, LogPublishPayload, PluginMessage, ProtocolError, ReasonPayload,
+    StateUpdatePayload, codes,
+};
 
 type Reply = Result<Value, ProtocolError>;
 
@@ -74,6 +79,14 @@ impl MdClient {
         self.call(host_invoke(api, operation, arguments), timeout)
     }
 
+    /// [`invoke`](Self::invoke) one of the host operations this crate calls, with typed
+    /// arguments.
+    pub(crate) fn invoke_op<A: Serialize>(&self, op: HostOp, arguments: Option<A>) -> Reply {
+        let arguments =
+            arguments.map(|a| serde_json::to_value(a).expect("host API arguments serialize"));
+        self.invoke(op.api, op.operation, arguments)
+    }
+
     /// [`invoke`](Self::invoke) a call that must not run twice, so it can be retried
     /// safely: the host answers a repeat of `key` with the first call's cached result, or
     /// `DUPLICATE_IDEMPOTENCY_KEY` while the first is still running. Keep `key` stable
@@ -102,18 +115,20 @@ impl MdClient {
     }
 
     /// Send a `host.invoke` and wait; on timeout, tell the host it may stop.
-    fn call(&self, env: Envelope, timeout: Duration) -> Reply {
+    fn call(&self, env: Envelope<PluginMessage>, timeout: Duration) -> Reply {
         let id = env.id.clone();
         let reply = self.request(env, timeout);
         if matches!(&reply, Err(e) if e.code == codes::TIMEOUT) {
-            let cancel = Envelope::reply("host.cancel", &id, Some(json!({ "reason": "timeout" })));
-            self.send(cancel.to_frame());
+            let cancel = PluginMessage::HostCancel {
+                payload: ReasonPayload::new("timeout"),
+            };
+            self.send(Envelope::reply(cancel, &id).to_frame());
         }
         reply
     }
 
     /// Send `env` and block until the host's correlated reply (or `timeout`).
-    fn request(&self, env: Envelope, timeout: Duration) -> Reply {
+    fn request(&self, env: Envelope<PluginMessage>, timeout: Duration) -> Reply {
         let id = env.id.clone();
         let (tx, rx) = bounded(1);
         self.inner.pending.lock().unwrap().insert(id.clone(), tx);
@@ -132,7 +147,7 @@ impl MdClient {
                 self.inner.pending.lock().unwrap().remove(&id);
                 Err(ProtocolError::new(
                     codes::TIMEOUT,
-                    &format!("{} timed out", env.ty),
+                    &format!("{} timed out", env.message.type_name()),
                 ))
             }
         }
@@ -142,10 +157,11 @@ impl MdClient {
     /// now instead of at its next poll (`widgets`/`invalidate-icon`). A hint: the host
     /// still compares versions before refetching bytes.
     pub fn invalidate_icon(&self, local_id: &str) -> Result<(), ProtocolError> {
-        self.invoke(
-            "widgets",
-            "invalidate-icon",
-            Some(json!({ "actionId": local_id })),
+        self.invoke_op(
+            host_ops::WIDGETS_INVALIDATE_ICON,
+            Some(ActionIdArguments {
+                action_id: local_id,
+            }),
         )
         .map(|_| ())
     }
@@ -154,11 +170,51 @@ impl MdClient {
     /// it reads again now instead of at its next poll (`state.update`). Does not block;
     /// held back while the host has paused the plugin.
     pub fn state_changed(&self, local_id: &str) {
-        let env = Envelope::new(
-            "state.update",
-            Some(json!({ "kind": "actions", "localId": local_id })),
-        );
-        self.send(env.to_frame());
+        self.state_update(crate::action_ops::KIND, Some(local_id));
+    }
+
+    /// Tell the host that the set of variables changed (a provider's `variables()` now
+    /// answers differently, say after configuration), so it describes them again
+    /// (`state.update` for `variables`). Does not block; held back while paused.
+    pub fn variables_changed(&self) {
+        self.state_update(crate::variable_ops::KIND, None);
+    }
+
+    fn state_update(&self, kind: &str, local_id: Option<&str>) {
+        let update = PluginMessage::StateUpdate {
+            payload: StateUpdatePayload {
+                kind: kind.to_string(),
+                local_id: local_id.map(str::to_string),
+            },
+        };
+        self.send(Envelope::new(update).to_frame());
+    }
+
+    /// Ask the host to read variables on its next poll instead of at their refresh
+    /// interval (`variables`/`refresh`): the ones named in `ids`, or every one when `ids`
+    /// is empty. Requests are merged while one is pending, so calling it from every
+    /// callback of an event stream is fine. Best effort: a host that predates it answers
+    /// `CAPABILITY_UNSUPPORTED`, which counts as done (the variables are still polled).
+    /// Blocks until the host answered.
+    pub fn refresh_variables(&self, ids: &[&str]) -> Result<(), ProtocolError> {
+        let arguments = (!ids.is_empty()).then_some(VariablesRefreshArguments {
+            definition_ids: ids,
+        });
+        match self.invoke_op(host_ops::VARIABLES_REFRESH, arguments) {
+            Err(e) if e.code == codes::CAPABILITY_UNSUPPORTED => Ok(()),
+            other => other.map(|_| ()),
+        }
+    }
+
+    /// Queue a `log.publish` batch. False when no session is attached.
+    pub(crate) fn publish_logs(&self, events: Vec<LogEventDto>, dropped: u64) -> bool {
+        let publish = PluginMessage::LogPublish {
+            payload: LogPublishPayload {
+                events,
+                dropped: (dropped > 0).then_some(dropped),
+            },
+        };
+        self.send(Envelope::new(publish).to_frame())
     }
 
     /// Upload `bytes` over the `asset.*` pipeline (one acknowledged step at a time, all
@@ -186,33 +242,33 @@ impl MdClient {
             .collect();
         let asset_id = wire::new_id();
         let deadline = Instant::now() + limits.asset_upload;
-        let step = |ty: &str, payload: Value| -> Result<(), ProtocolError> {
+        // Each step waits for its `asset.ack`; a refused step comes back as an error.
+        let step = |message: PluginMessage| -> Result<(), ProtocolError> {
             let left = deadline.saturating_duration_since(Instant::now());
-            let ack = self.request(Envelope::new(ty, Some(payload)), left)?;
-            if ack["accepted"].as_bool() == Some(true) {
-                Ok(())
-            } else {
-                Err(ProtocolError::new(
-                    codes::INTERNAL_ERROR,
-                    &format!("the host refused {ty}"),
-                ))
-            }
+            self.request(Envelope::new(message), left).map(|_| ())
         };
 
-        step(
-            "asset.begin",
-            json!({
-                "assetId": asset_id, "kind": kind, "mimeType": mime_type,
-                "totalBytes": bytes.len(), "contentHash": hash,
-            }),
-        )?;
+        step(PluginMessage::AssetBegin {
+            payload: AssetBeginPayload {
+                asset_id: asset_id.clone(),
+                kind: kind.to_string(),
+                mime_type: mime_type.to_string(),
+                total_bytes: bytes.len(),
+                content_hash: hash.clone(),
+            },
+        })?;
         for (index, chunk) in bytes.chunks(limits.max_asset_chunk_bytes).enumerate() {
-            step(
-                "asset.chunk",
-                json!({ "assetId": asset_id, "index": index, "data": STANDARD.encode(chunk) }),
-            )?;
+            step(PluginMessage::AssetChunk {
+                payload: AssetChunkPayload {
+                    asset_id: asset_id.clone(),
+                    index,
+                    data: STANDARD.encode(chunk),
+                },
+            })?;
         }
-        step("asset.commit", json!({ "assetId": asset_id }))?;
+        step(PluginMessage::AssetCommit {
+            payload: AssetCommitPayload { asset_id },
+        })?;
         Ok(hash)
     }
 
@@ -224,12 +280,12 @@ impl MdClient {
         title: impl Into<String>,
         message: impl Into<String>,
     ) -> Result<(), ProtocolError> {
-        self.invoke(
-            "notifications",
-            "notify",
-            Some(json!({ "title": title.into(), "message": message.into() })),
-        )
-        .map(|_| ())
+        let arguments = NotificationArguments {
+            title: title.into(),
+            message: message.into(),
+        };
+        self.invoke_op(host_ops::NOTIFICATIONS_NOTIFY, Some(arguments))
+            .map(|_| ())
     }
 
     /// Show a desktop notification (`desktop-notifications`/`show`; needs the
@@ -239,12 +295,12 @@ impl MdClient {
         title: impl Into<String>,
         message: impl Into<String>,
     ) -> Result<(), ProtocolError> {
-        self.invoke(
-            "desktop-notifications",
-            "show",
-            Some(json!({ "title": title.into(), "message": message.into() })),
-        )
-        .map(|_| ())
+        let arguments = NotificationArguments {
+            title: title.into(),
+            message: message.into(),
+        };
+        self.invoke_op(host_ops::DESKTOP_NOTIFICATIONS_SHOW, Some(arguments))
+            .map(|_| ())
     }
 
     // ---- runtime side ----------------------------------------------------
@@ -280,10 +336,68 @@ impl MdClient {
     }
 }
 
-fn host_invoke(api: &str, operation: &str, arguments: Option<Value>) -> Envelope {
-    let mut payload = json!({ "api": api, "operation": operation });
-    if let Some(a) = arguments {
-        payload["arguments"] = a;
+fn host_invoke(api: &str, operation: &str, arguments: Option<Value>) -> Envelope<PluginMessage> {
+    Envelope::new(PluginMessage::HostInvoke {
+        payload: HostInvokePayload {
+            api: api.to_string(),
+            operation: operation.to_string(),
+            arguments,
+        },
+    })
+}
+
+/// One host API operation, as `x-macrodeck-host-operations` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HostOp {
+    pub api: &'static str,
+    pub operation: &'static str,
+}
+
+/// The host operations this crate calls itself. The drift tests check each against the
+/// spec's catalogue.
+pub(crate) mod host_ops {
+    use super::HostOp;
+
+    const fn op(api: &'static str, operation: &'static str) -> HostOp {
+        HostOp { api, operation }
     }
-    Envelope::new("host.invoke", Some(payload))
+
+    pub(crate) const WIDGETS_INVALIDATE_ICON: HostOp = op("widgets", "invalidate-icon");
+    pub(crate) const VARIABLES_REFRESH: HostOp = op("variables", "refresh");
+    pub(crate) const NOTIFICATIONS_NOTIFY: HostOp = op("notifications", "notify");
+    pub(crate) const DESKTOP_NOTIFICATIONS_SHOW: HostOp = op("desktop-notifications", "show");
+    pub(crate) const REQUEST_ITEM_PICKER: HostOp = op("action-interactions", "request-item-picker");
+    pub(crate) const REQUEST_DEVICE_PICKER: HostOp =
+        op("action-interactions", "request-device-picker");
+
+    #[cfg(test)]
+    pub(crate) const ALL: &[HostOp] = &[
+        WIDGETS_INVALIDATE_ICON,
+        VARIABLES_REFRESH,
+        NOTIFICATIONS_NOTIFY,
+        DESKTOP_NOTIFICATIONS_SHOW,
+        REQUEST_ITEM_PICKER,
+        REQUEST_DEVICE_PICKER,
+    ];
+}
+
+/// `widgets/invalidate-icon`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ActionIdArguments<'a> {
+    pub action_id: &'a str,
+}
+
+/// `VariablesRefreshArguments`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VariablesRefreshArguments<'a> {
+    pub definition_ids: &'a [&'a str],
+}
+
+/// `notifications/notify`, and `DesktopNotificationShowArguments`.
+#[derive(Serialize)]
+pub(crate) struct NotificationArguments {
+    pub title: String,
+    pub message: String,
 }

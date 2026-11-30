@@ -5,7 +5,9 @@ use std::{fs, io, path::PathBuf};
 use tracing_appender::{non_blocking, non_blocking::WorkerGuard};
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::time::FormatTime;
-use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{
+    EnvFilter, Layer, Registry, fmt, layer::SubscriberExt, util::SubscriberInitExt,
+};
 
 const DEFAULT_KEEP_RUNS: usize = 4;
 
@@ -71,6 +73,21 @@ pub fn init(plugin_id: &str) -> WorkerGuard {
 
 /// Same as `init` but lets you set the file prefix and how many runs to keep.
 pub fn init_with(plugin_id: &str, file_prefix: &str, keep_runs: usize) -> WorkerGuard {
+    init_layered(plugin_id, file_prefix, keep_runs, Vec::new())
+}
+
+/// A layer added next to the log file by [`init_layered`].
+pub type BoxedLayer = Box<dyn Layer<Registry> + Send + Sync + 'static>;
+
+/// Same as [`init_with`], plus `extra` layers next to the log file (a platform's own
+/// sink, such as forwarding to the host). `RUST_LOG` filters the file only; each extra
+/// layer brings its own filter.
+pub fn init_layered(
+    plugin_id: &str,
+    file_prefix: &str,
+    keep_runs: usize,
+    extra: Vec<BoxedLayer>,
+) -> WorkerGuard {
     let dir = logs_dir(plugin_id).expect("failed to create logs dir");
     cleanup_old_runs(&dir, file_prefix, keep_runs);
 
@@ -101,13 +118,14 @@ pub fn init_with(plugin_id: &str, file_prefix: &str, keep_runs: usize) -> Worker
         .with_timer(timer)
         .with_ansi(false)
         .with_target(true)
-        .with_level(true);
+        .with_level(true)
+        .with_filter(env_filter);
+
+    let mut layers: Vec<BoxedLayer> = vec![Box::new(fmt_layer)];
+    layers.extend(extra);
 
     // Try to install a global subscriber; if one already exists, do nothing.
-    let _ = tracing_subscriber::registry()
-        .with(env_filter)
-        .with(fmt_layer)
-        .try_init();
+    let _ = tracing_subscriber::registry().with(layers).try_init();
 
     guard
 }

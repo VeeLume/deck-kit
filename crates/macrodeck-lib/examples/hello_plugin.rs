@@ -1,8 +1,8 @@
 //! Example Macro Deck 3 plugin, laid out like a streamdeck-lib plugin:
 //! actions as structs with `ActionStatic` ids, an extension for shared state, a topic, an
 //! adapter (a plain `deck-core` adapter that would run unchanged on Stream Deck), an
-//! action with dynamic options, button state and icon, and one that asks the pressing
-//! client to pick something.
+//! action with dynamic options, button state and icon, one that asks the pressing client
+//! to pick something, variables (one of them writable), and logs forwarded to the host.
 //!
 //! Run it against the scripted mock host:
 //!   cargo run -p macrodeck-lib --example mock_host -- target/debug/examples/hello_plugin.exe
@@ -73,6 +73,8 @@ impl Action for SayHello {
         if let Some(stats) = cx.try_ext::<Stats>() {
             stats.greetings.fetch_add(1, Ordering::Relaxed);
         }
+        // Reaches the host's log viewer too (see `main`).
+        tracing::info!(name, "saying hello");
         // Plugin → host call from inside the handler (blocking; we are on a worker thread).
         cx.md().notify("Hello", format!("Hello, {name}!")).into()
     }
@@ -257,6 +259,60 @@ impl Action for ToggleLight {
     }
 }
 
+// ---- variables -------------------------------------------------------------
+
+/// A dimmer level the `hello_brightness` variable reads and writes.
+pub struct Dimmer(Mutex<f64>);
+
+/// `{{ vars.hello_greetings }}`, `{{ vars.hello_lights_on }}` and a writable
+/// `{{ vars.hello_brightness }}` a Slider widget can bind to. Answers from the extensions
+/// the actions keep current; the host polls.
+pub struct HelloVariables;
+
+impl VariableProvider for HelloVariables {
+    fn variables(&self, _cx: &Context) -> Vec<VariableDefinition> {
+        vec![
+            VariableDefinition::new("greetings", "hello_greetings", VariableType::Numeric)
+                .display_name("Greetings sent")
+                .decimal_places(0),
+            VariableDefinition::new("lights-on", "hello_lights_on", VariableType::Numeric)
+                .display_name("Lights on"),
+            VariableDefinition::new("brightness", "hello_brightness", VariableType::Numeric)
+                .display_name("Brightness")
+                .unit("%")
+                .semantic_kind(semantic_kind::PERCENTAGE)
+                .writable(),
+        ]
+    }
+
+    fn read(&self, cx: &Context, id: &str) -> VariableReading {
+        match id {
+            "greetings" => VariableReading::of(
+                cx.try_ext::<Stats>()
+                    .map(|s| s.greetings.load(Ordering::Relaxed)),
+            ),
+            "lights-on" => {
+                VariableReading::of(cx.try_ext::<Lights>().map(|l| l.0.lock().unwrap().len()))
+            }
+            "brightness" => match cx.try_ext::<Dimmer>() {
+                Some(d) => VariableReading::of(*d.0.lock().unwrap()).range(0.0, 100.0, 1.0),
+                None => VariableReading::unavailable(),
+            },
+            _ => VariableReading::unavailable(),
+        }
+    }
+
+    fn write(&self, cx: &Context, _id: &str, value: VariableValue) -> WriteResult {
+        // Only `brightness` declares `writable`, so only it gets here.
+        let (Some(level), Some(dimmer)) = (value.as_f64(), cx.try_ext::<Dimmer>()) else {
+            return WriteResult::InvalidValue("Brightness is a number from 0 to 100".into());
+        };
+        *dimmer.0.lock().unwrap() = level.clamp(0.0, 100.0);
+        tracing::info!(level, "brightness set");
+        WriteResult::Applied
+    }
+}
+
 // ---- adapter (platform-neutral deck-core adapter) -------------------------
 
 pub struct HeartbeatAdapter;
@@ -294,10 +350,17 @@ impl Adapter for HeartbeatAdapter {
 // ---- entry ---------------------------------------------------------------
 
 fn main() -> anyhow::Result<()> {
-    // Log to stderr for the example; a real plugin would use `init(PLUGIN_ID)` (log files).
-    tracing_subscriber::fmt()
-        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
+    // Log to stderr and to the host for the example. A real plugin calls
+    // `let _guard = init(PLUGIN_ID);`, which writes a log file and forwards to the host.
+    use tracing_subscriber::prelude::*;
+    let stderr = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
+        .with_filter(tracing_subscriber::EnvFilter::new(
+            std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()),
+        ));
+    tracing_subscriber::registry()
+        .with(stderr)
+        .with(macrodeck_lib::host_log_layer(tracing::Level::INFO))
         .init();
     tracing::info!(plugin = PLUGIN_ID, "starting");
 
@@ -313,9 +376,11 @@ fn main() -> anyhow::Result<()> {
         .add_action(Wait)
         .add_action(ToggleLight)
         .add_action(PickTrack)
+        .add_variables(HelloVariables)
         .add_adapter(HeartbeatAdapter)
         .add_extension(Arc::new(Stats::default()))
         .add_extension(Arc::new(Lights::default()))
+        .add_extension(Arc::new(Dimmer(Mutex::new(80.0))))
         .set_hooks(hooks);
     run_plugin(plugin)
 }

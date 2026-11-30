@@ -25,7 +25,7 @@ pub use crate::bus::{Bus, BusTyped};
 pub use crate::context::{Context, Extensions};
 pub use crate::events::{ActionTarget, AdapterControl, AdapterTarget, ErasedTopic, TopicId};
 pub use crate::hooks::{HookFn, HookKind, Hooks};
-pub use crate::logger::{init, init_with};
+pub use crate::logger::{BoxedLayer, init, init_layered, init_with};
 pub use crate::runtime::{ActionSink, ChannelBus, CoreMsg, CoreRuntime};
 pub use crate::settings::{ActionSettings, SettingValue, Settings};
 

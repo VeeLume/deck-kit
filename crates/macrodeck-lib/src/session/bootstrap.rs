@@ -1,10 +1,11 @@
 // bootstrap.rs — creating a session over HTTP (`POST /api/plugins/sessions`).
 
-use serde_json::json;
 use std::time::{Duration, Instant};
 
 use super::{MAX_AUTH_FAILURES, SessionDeps};
-use crate::md_protocol::wire::{self, Limits, SessionRequest, SessionResponse, VersionRange};
+use crate::md_protocol::wire::{
+    self, Limits, SdkUsage, SessionRequest, SessionResponse, VersionRange,
+};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -46,7 +47,10 @@ pub(crate) fn create_session(
         capabilities: d.declared(),
         declared_name: Some(d.name.clone()),
         declared_version: Some(d.version.clone()),
-        sdk: Some(json!({ "sdkVersion": "3.0.0", "deprecatedApis": [] })),
+        sdk: Some(SdkUsage {
+            sdk_version: "3.0.0".into(),
+            deprecated_apis: Vec::new(),
+        }),
     };
     let response = ureq::post(&format!("{}/api/plugins/sessions", d.cfg.host_url))
         .set("X-MacroDeck-Plugin-Id", &d.cfg.plugin_id)

@@ -22,11 +22,13 @@ use crate::capability::Capability;
 use crate::context::MdPlatform;
 use crate::health::{self, Info, SessionStatus};
 use crate::hooks::{AppHooks, HookEvent};
+use crate::host_log;
 use crate::host_watch;
 use crate::launch::{LaunchConfig, Mode};
 use crate::md_protocol::MdClient;
 use crate::plugin::Plugin;
 use crate::session::{self, Invocations, SessionDeps};
+use crate::variable_registry::VariableRegistry;
 
 pub(crate) fn run(plugin: Plugin, cfg: LaunchConfig) -> anyhow::Result<()> {
     let shutdown = CancelToken::default();
@@ -63,9 +65,7 @@ pub(crate) fn run(plugin: Plugin, cfg: LaunchConfig) -> anyhow::Result<()> {
         platform,
     );
     let registry = Arc::new(ActionRegistry::new(plugin.actions));
-    status
-        .declared
-        .store(registry.len(), std::sync::atomic::Ordering::Relaxed);
+    host_log::spawn_shipper(client.clone(), shutdown.clone());
 
     // ---------- runtime thread ----------
     // The session starts only once hooks and actions are initialised, so the host can
@@ -81,7 +81,12 @@ pub(crate) fn run(plugin: Plugin, cfg: LaunchConfig) -> anyhow::Result<()> {
     let _ = ready_rx.recv();
 
     // ---------- session (until stop), on this thread ----------
-    let capabilities: Vec<Arc<dyn Capability>> = vec![registry];
+    let mut capabilities: Vec<Arc<dyn Capability>> = vec![registry];
+    // Without a provider the plugin has no `variables` kind, so the host's undeclared
+    // `variables/describe` at registration is answered CAPABILITY_UNSUPPORTED.
+    if !plugin.variables.is_empty() {
+        capabilities.push(Arc::new(VariableRegistry::new(plugin.variables)));
+    }
     session::run(&SessionDeps {
         cfg,
         name,
