@@ -156,6 +156,22 @@ impl Capability for UiRegistry {
         })
     }
 
+    fn session_opened(&self, cx: &Context) {
+        // A new plugin session holds none of the plugin's resources: register them again,
+        // on a thread of its own (the calls wait for the host).
+        if self.client.ui_hub().kept_resources().is_empty() {
+            return;
+        }
+        let client = self.client.clone();
+        let cx = cx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("macrodeck-ui-resources".into())
+            .spawn(move || client.reregister_ui_resources(&cx));
+        if let Err(e) = spawned {
+            tracing::warn!("no thread to register the UI resources again: {e}");
+        }
+    }
+
     fn session_lost(&self, cx: &Context) {
         // UI sessions are never resumed, and the host cancels every open modal.
         let hub = self.client.ui_hub();

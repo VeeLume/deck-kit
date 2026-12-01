@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::tree::{WirePatch, WireTree, patch_to_wire};
-use super::{ModalOutcome, UiEvent, UiOrigin, UiSurface, UiUpdate, UiView};
+use super::{ModalOutcome, UiEvent, UiOrigin, UiResource, UiSurface, UiUpdate, UiView};
 use crate::capability::actions::CancelToken;
 use crate::md_protocol::MdClient;
 
@@ -30,6 +30,17 @@ pub(crate) struct UiHub {
     /// By session id.
     sessions: Mutex<HashMap<String, Arc<UiSession>>>,
     modals: Mutex<Modals>,
+    /// The resources the plugin registered, by name: Macro Deck drops them with the plugin
+    /// session, so they are registered again on every session.
+    resources: Mutex<HashMap<String, KeptResource>>,
+}
+
+/// A registered resource: its bytes (to register it again) and the handle last answered.
+#[derive(Clone)]
+pub(crate) struct KeptResource {
+    pub bytes: Arc<[u8]>,
+    pub media_type: String,
+    pub handle: UiResource,
 }
 
 #[derive(Default)]
@@ -67,12 +78,42 @@ impl UiHub {
             .collect()
     }
 
+    pub(crate) fn all(&self) -> Vec<Arc<UiSession>> {
+        self.sessions.lock().unwrap().values().cloned().collect()
+    }
+
     pub(crate) fn take_all(&self) -> Vec<Arc<UiSession>> {
         self.sessions
             .lock()
             .unwrap()
             .drain()
             .map(|(_, s)| s)
+            .collect()
+    }
+
+    // ---- resources ----------------------------------------------------------
+
+    pub(crate) fn keep_resource(&self, name: &str, kept: KeptResource) {
+        self.resources
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), kept);
+    }
+
+    pub(crate) fn forget_resource(&self, name: &str) {
+        self.resources.lock().unwrap().remove(name);
+    }
+
+    pub(crate) fn resource(&self, name: &str) -> Option<UiResource> {
+        let resources = self.resources.lock().unwrap();
+        resources.get(name).map(|k| k.handle.clone())
+    }
+
+    pub(crate) fn kept_resources(&self) -> Vec<(String, KeptResource)> {
+        let resources = self.resources.lock().unwrap();
+        resources
+            .iter()
+            .map(|(n, k)| (n.clone(), k.clone()))
             .collect()
     }
 

@@ -265,6 +265,7 @@ impl UiView for LightPickerView {
 const HELLO_TILE: &str = "hello-tile";
 /// The tile's picture, registered as a UI resource under one name for every tile.
 const TILE_PNG: &[u8] = include_bytes!("bundle/tile.png");
+const TILE_ART: &str = "hello-tile";
 
 /// One struct for a tile's data: its keys and defaults (`ActionSettings`, to read it), the
 /// configuration form and the data schema (`ActionParams`, through `WidgetConfig`).
@@ -356,7 +357,8 @@ struct HelloTile {
     label: String,
     /// The light the user picked in the form, shown under the label.
     light: Option<String>,
-    art: Option<UiResource>,
+    /// Whether the tile shows its picture (the form's toggle, and the picture registered).
+    picture: bool,
     /// Whether the tile takes the presses (no press flow bound yet) or leaves them to the
     /// user's flows: a tree that declares a press event takes every press.
     claims: bool,
@@ -369,15 +371,17 @@ struct HelloTile {
 impl HelloTile {
     fn new(cx: &Context, surface: &UiSurface) -> Self {
         // Blocks, on the worker that opens the session; bytes the host already holds are
-        // not sent again, so every tile can ask.
-        let art = match cx
+        // not sent again, so every tile can ask. The client registers it again after a
+        // reconnect, so the tree reads the current handle (`ui_resource`) instead of
+        // keeping this one.
+        let registered = match cx
             .md()
-            .register_ui_resource("hello-tile", TILE_PNG, "image/png")
+            .register_ui_resource(TILE_ART, TILE_PNG, "image/png")
         {
-            Ok(art) => Some(art),
+            Ok(_) => true,
             Err(e) => {
                 tracing::warn!(error = %e, "tile picture not registered; drawing text only");
-                None
+                false
             }
         };
         // The saved data, read through the same struct that declares the form; a reopened
@@ -385,7 +389,7 @@ impl HelloTile {
         let data = surface.widget_data();
         let settings: TileSettings = Settings::from(&data).parse();
         let claims = tile_config().claims_presses(&data);
-        let art = art.filter(|_| settings.picture);
+        let picture = registered && settings.picture;
         let light = KNOWN_LIGHTS
             .iter()
             .find(|(id, _)| *id == settings.light)
@@ -402,7 +406,7 @@ impl HelloTile {
             widget,
             label: settings.label,
             light,
-            art,
+            picture,
             claims,
             safe_area: surface.safe_area(),
             local: TileState::default(),
@@ -437,8 +441,12 @@ impl UiView for HelloTile {
         if self.claims {
             tile = tile.on_all([UiEventKind::PressStart, UiEventKind::PressEnd]);
         }
-        if let Some(art) = &self.art {
-            tile = tile.child(UiNode::image("art", art).size(Length::basis(0.4)));
+        if let Some(art) = self
+            .picture
+            .then(|| cx.md().ui_resource(TILE_ART))
+            .flatten()
+        {
+            tile = tile.child(UiNode::image("art", &art).size(Length::basis(0.4)));
         }
         tile = tile.child(UiNode::text("label", self.caption(cx)).size(Length::basis(0.15)));
         if let Some(light) = &self.light {

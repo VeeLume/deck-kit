@@ -2233,11 +2233,38 @@ async fn main() -> anyhow::Result<()> {
     send(&mut sock, json!({"type":"session.welcome","id":id(),"correlationId":hello["id"],"payload":{"sessionId":SESSION_ID,"resumed":true}})).await?;
     let inv = invoke("actions", "say-hello", "describe", json!({}));
     send(&mut sock, inv.clone()).await?;
-    let res = recv(&mut sock, t).await.unwrap_or_default();
+    // The plugin registers its UI resources again on every session; on a resume the host
+    // still holds the bytes and answers the handle without an upload.
+    let (mut res, mut reregistered, mut uploaded) = (Value::Null, vec![], false);
+    let deadline = Instant::now() + t;
+    while res.is_null() || reregistered.is_empty() {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let Some(m) = recv(&mut sock, left).await else {
+            break;
+        };
+        if m["correlationId"] == inv["id"] {
+            res = m;
+        } else if m["type"] == "host.invoke" && m["payload"]["operation"] == "register-resource" {
+            let args = &m["payload"]["arguments"];
+            reregistered.push(args["name"].as_str().unwrap_or_default().to_string());
+            let data = json!({"resource":{"resourceId":"res-1","contentHash":args["contentHash"],
+                                          "mediaType":"image/png","byteLength":600}});
+            send(&mut sock, json!({"type":"host.result","id":id(),"correlationId":m["id"],"payload":{"data":data}})).await?;
+        } else if m["type"] == "asset.begin" {
+            uploaded = true;
+        }
+    }
     r.check(
         "resumed session serves invokes without re-declaring",
         res["type"] == "capability.result" && res["correlationId"] == inv["id"],
         &res,
+    );
+    r.check(
+        "a new session gets the plugin's UI resources again, without an upload",
+        reregistered == ["hello-tile"] && !uploaded,
+        format!("{reregistered:?}, uploaded: {uploaded}"),
     );
 
     // --- supervisor stop

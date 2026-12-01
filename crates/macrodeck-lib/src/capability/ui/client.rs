@@ -5,7 +5,9 @@
 use deck_core::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::sync::Arc;
 
+use super::hub::KeptResource;
 use super::tree::{WirePatch, WireTree};
 use super::{Modal, ModalOutcome, UiResource};
 use crate::capability::actions::CancelToken;
@@ -23,9 +25,64 @@ impl MdClient {
     /// in the tree. Bytes the host already holds are not sent again. Blocks.
     ///
     /// `media_type` is `image/png`, `image/jpeg`, `image/webp` or `image/gif` (Macro Deck
-    /// takes no SVG from a plugin), at most `maxUiResourceBytes` (2 MiB). Resources live as
-    /// long as the plugin's session: register again after a reconnect that did not resume.
+    /// takes no SVG from a plugin), at most `maxUiResourceBytes` (2 MiB).
+    ///
+    /// Macro Deck drops a plugin's resources when its session ends. The client keeps what
+    /// it registered (the bytes stay in memory until [`remove_ui_resource`]) and registers
+    /// it again on every new session; when a handle changes, every open view rebuilds. So
+    /// build trees with the current handle, [`ui_resource`](Self::ui_resource), rather
+    /// than one kept from an earlier call.
+    ///
+    /// [`remove_ui_resource`]: Self::remove_ui_resource
     pub fn register_ui_resource(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        media_type: &str,
+    ) -> Result<UiResource, ProtocolError> {
+        let handle = self.send_ui_resource(name, bytes, media_type)?;
+        self.ui_hub().keep_resource(
+            name,
+            KeptResource {
+                bytes: Arc::from(bytes),
+                media_type: media_type.to_string(),
+                handle: handle.clone(),
+            },
+        );
+        Ok(handle)
+    }
+
+    /// The current handle of a resource registered under `name`; `None` for a name never
+    /// registered (or removed). Cheap: read it in [`UiView::tree`](crate::UiView::tree).
+    pub fn ui_resource(&self, name: &str) -> Option<UiResource> {
+        self.ui_hub().resource(name)
+    }
+
+    /// Register every kept resource with the session that just opened; rebuild every open
+    /// view when a handle changed. On a resumed session the host still holds the bytes, so
+    /// each costs one call and no upload.
+    pub(crate) fn reregister_ui_resources(&self, cx: &Context) {
+        let mut changed = false;
+        for (name, kept) in self.ui_hub().kept_resources() {
+            match self.send_ui_resource(&name, &kept.bytes, &kept.media_type) {
+                Ok(handle) => {
+                    if handle != kept.handle {
+                        changed = true;
+                        self.ui_hub()
+                            .keep_resource(&name, KeptResource { handle, ..kept });
+                    }
+                }
+                Err(e) => tracing::warn!("could not register the UI resource '{name}' again: {e}"),
+            }
+        }
+        if changed {
+            for session in self.ui_hub().all() {
+                session.rebuild(cx);
+            }
+        }
+    }
+
+    fn send_ui_resource(
         &self,
         name: &str,
         bytes: &[u8],
@@ -63,6 +120,7 @@ impl MdClient {
     /// Free a resource's name and bytes (`ui/remove-resource`). Removing a name that holds
     /// nothing is not an error. Blocks.
     pub fn remove_ui_resource(&self, name: &str) -> Result<(), ProtocolError> {
+        self.ui_hub().forget_resource(name);
         let args = RemoveResourceArguments { name };
         self.invoke_op(host_ops::UI_REMOVE_RESOURCE, Some(args))
             .map(|_| ())
