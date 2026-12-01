@@ -57,6 +57,17 @@ impl UiHub {
         self.sessions.lock().unwrap().remove(session_id)
     }
 
+    /// The open sessions that show the widget `widget_id` (one per viewer: the app, a web
+    /// client, the renderer of a hardware deck's keys).
+    pub(crate) fn sessions_of_widget(&self, widget_id: &str) -> Vec<Arc<UiSession>> {
+        let sessions = self.sessions.lock().unwrap();
+        sessions
+            .values()
+            .filter(|s| s.surface.widget_id() == Some(widget_id))
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn take_all(&self) -> Vec<Arc<UiSession>> {
         self.sessions
             .lock()
@@ -414,6 +425,30 @@ pub(crate) mod tests {
             hub.await_modal("m4", &CancelToken::default()),
             ModalOutcome::Cancelled
         );
+    }
+
+    #[test]
+    fn a_widget_is_found_in_every_view_of_it() {
+        let hub = UiHub::default();
+        let view = |session: &str, widget: &str| {
+            let surface = UiSurface {
+                session_id: session.into(),
+                kind: "widget".into(),
+                session_mode: "shared".into(),
+                attributes: serde_json::from_value(json!({ "widgetId": widget })).unwrap(),
+                ui_model_version: 4,
+            };
+            let counter = Counter {
+                count: 0,
+                seen: Arc::default(),
+            };
+            UiSession::start(MdClient::new(), surface, Box::new(counter)).unwrap()
+        };
+        hub.insert(view("app", "w-1"));
+        hub.insert(view("keys", "w-1"));
+        hub.insert(view("other", "w-2"));
+        assert_eq!(hub.sessions_of_widget("w-1").len(), 2);
+        assert_eq!(hub.sessions_of_widget("w-3").len(), 0);
     }
 
     #[test]

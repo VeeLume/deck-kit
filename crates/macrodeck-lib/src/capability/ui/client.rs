@@ -6,13 +6,67 @@ use deck_core::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::Modal;
-use super::ModalOutcome;
+use super::{Modal, ModalOutcome, UiResource};
 use crate::capability::actions::CancelToken;
-use crate::md_protocol::wire::ProtocolError;
-use crate::md_protocol::{MdClient, host_ops};
+use crate::md_protocol::wire::{self, ProtocolError, codes};
+use crate::md_protocol::{MdClient, asset_kinds, host_ops};
+
+/// The media types Macro Deck takes as UI resources from a plugin.
+const UI_RESOURCE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
 
 impl MdClient {
+    /// Make `bytes` an image a tree can show ([`UiNode::image`](crate::UiNode::image),
+    /// [`UiNode::source`](crate::UiNode::source)), under `name` (a letter or digit, then up
+    /// to 63 letters, digits, `-` or `_`). Registering a name again replaces its picture:
+    /// the handle's `resource_id` stays, its `content_hash` changes, so put the new handle
+    /// in the tree. Bytes the host already holds are not sent again. Blocks.
+    ///
+    /// `media_type` is `image/png`, `image/jpeg`, `image/webp` or `image/gif` (Macro Deck
+    /// takes no SVG from a plugin), at most `maxUiResourceBytes` (2 MiB). Resources live as
+    /// long as the plugin's session: register again after a reconnect that did not resume.
+    pub fn register_ui_resource(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        media_type: &str,
+    ) -> Result<UiResource, ProtocolError> {
+        if !UI_RESOURCE_TYPES.contains(&media_type) {
+            return Err(ProtocolError::new(
+                codes::INVALID_PAYLOAD,
+                &format!("Macro Deck does not take '{media_type}' as a UI resource from a plugin."),
+            ));
+        }
+        let content_hash = wire::content_hash(bytes);
+        let register = || -> Result<RegisterResourceResult, ProtocolError> {
+            let args = RegisterResourceArguments {
+                name,
+                content_hash: &content_hash,
+                media_type,
+            };
+            let data = self.invoke_op(host_ops::UI_REGISTER_RESOURCE, Some(args))?;
+            Ok(read::<RegisterResourceResult>(data))
+        };
+        let mut answer = register()?;
+        if answer.resource.is_none() && answer.upload_required {
+            self.upload_asset(asset_kinds::UI_RESOURCE, media_type, bytes)?;
+            answer = register()?;
+        }
+        answer.resource.ok_or_else(|| {
+            ProtocolError::new(
+                codes::INVALID_PAYLOAD,
+                "ui/register-resource answered no resource",
+            )
+        })
+    }
+
+    /// Free a resource's name and bytes (`ui/remove-resource`). Removing a name that holds
+    /// nothing is not an error. Blocks.
+    pub fn remove_ui_resource(&self, name: &str) -> Result<(), ProtocolError> {
+        let args = RemoveResourceArguments { name };
+        self.invoke_op(host_ops::UI_REMOVE_RESOURCE, Some(args))
+            .map(|_| ())
+    }
+
     /// Send a session's whole tree again, at a new revision, because what it shows changed
     /// outside an event (an adapter learnt something). `false` when no such session is
     /// open. Does not wait for the host.
@@ -20,6 +74,35 @@ impl MdClient {
         match self.ui_hub().session(session_id) {
             Some(session) => session.rebuild(cx),
             None => false,
+        }
+    }
+
+    /// Send the whole tree again to every open view of the widget `widget_id`: the app,
+    /// web clients and the renderer of a hardware deck's keys each have a session of their
+    /// own, so keep a widget's state outside the view (by widget id) and call this when it
+    /// changes. Does not wait: the views rebuild on a thread of their own, so it is safe
+    /// from a view's own [`event`](crate::UiView::event) (whose session then rebuilds
+    /// after the event returns). Returns how many views will rebuild.
+    pub fn rebuild_widget(&self, cx: &Context, widget_id: &str) -> usize {
+        let sessions = self.ui_hub().sessions_of_widget(widget_id);
+        let count = sessions.len();
+        if count == 0 {
+            return 0;
+        }
+        let cx = cx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("macrodeck-ui-rebuild".into())
+            .spawn(move || {
+                for session in sessions {
+                    session.rebuild(&cx);
+                }
+            });
+        match spawned {
+            Ok(_) => count,
+            Err(e) => {
+                tracing::warn!("no thread to rebuild widget views: {e}");
+                0
+            }
         }
     }
 
@@ -123,6 +206,30 @@ impl MdClient {
 /// A result's fields, or their defaults when the host sent none (an older host).
 fn read<T: for<'de> Deserialize<'de> + Default>(data: Value) -> T {
     serde_json::from_value(data).unwrap_or_default()
+}
+
+/// `UiRegisterResourceArguments`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RegisterResourceArguments<'a> {
+    pub name: &'a str,
+    pub content_hash: &'a str,
+    pub media_type: &'a str,
+}
+
+/// `UiRegisterResourceResult`: a handle, or a request to upload the bytes first.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct RegisterResourceResult {
+    pub resource: Option<UiResource>,
+    pub upload_required: bool,
+}
+
+/// `UiRemoveResourceArguments`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoveResourceArguments<'a> {
+    pub name: &'a str,
 }
 
 /// `UiSnapshotArguments`.

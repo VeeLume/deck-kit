@@ -22,6 +22,7 @@ mod tree;
 pub use tree::{Direction, Length, PatchOp, TextRole, TextWeight, UiNode};
 
 use deck_core::Context;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::capability::actions::CancelToken;
@@ -100,6 +101,8 @@ impl UiSurfaceKind {
 pub mod surface_kinds {
     pub const DIALOG: &str = "dialog";
     pub const WIDGET: &str = "widget";
+    /// A widget in the editor (draft data) or, with `sample`, the picker card.
+    pub const PREVIEW: &str = "preview";
     pub const CONFIG: &str = "config";
     pub const PAGE: &str = "page";
 }
@@ -140,7 +143,32 @@ impl UiSurface {
         self.attr_str("modalId")
     }
 
-    /// What the opener passed with [`Modal::data`].
+    /// Whether this `widget` or `preview` surface draws the widget type with this qualified
+    /// id (`cx.md().widget_type_id("tile")`).
+    pub fn is_widget_of(&self, widget_type_id: &str) -> bool {
+        matches!(
+            self.kind.as_str(),
+            surface_kinds::WIDGET | surface_kinds::PREVIEW
+        ) && self.widget_type() == Some(widget_type_id)
+    }
+
+    /// The widget a `widget` surface draws; `None` for a preview or an unsaved widget.
+    pub fn widget_id(&self) -> Option<&str> {
+        self.attr_str("widgetId")
+    }
+
+    /// The qualified widget type id of a `widget` or `preview` surface.
+    pub fn widget_type(&self) -> Option<&str> {
+        self.attr_str("widgetType")
+    }
+
+    /// A picker card: draw a representative sample, without reading anything live.
+    pub fn is_sample(&self) -> bool {
+        self.attributes.get("sample").and_then(Value::as_bool) == Some(true)
+    }
+
+    /// For a dialog, what the opener passed with [`Modal::data`]; for a widget or preview,
+    /// the widget's stored (or draft) data.
     pub fn data(&self) -> Option<&Map<String, Value>> {
         self.attributes.get("data").and_then(Value::as_object)
     }
@@ -261,6 +289,24 @@ impl std::fmt::Debug for UiOrigin {
             .field("session_id", &self.session_id)
             .field("client_id", &self.client_id)
             .finish_non_exhaustive()
+    }
+}
+
+/// A handle to an image Macro Deck serves (`UiResourceHandleDto`), from
+/// [`MdClient::register_ui_resource`]. A tree references it instead of carrying bytes;
+/// clients cache the bytes by `content_hash`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiResource {
+    pub resource_id: String,
+    pub content_hash: String,
+    pub media_type: String,
+    pub byte_length: i64,
+}
+
+impl From<&UiResource> for Value {
+    fn from(r: &UiResource) -> Self {
+        serde_json::to_value(r).expect("a resource handle serializes")
     }
 }
 

@@ -56,6 +56,9 @@ static CONFIG_CALLS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 /// layout and device on each connect, from a thread of its own, so `recv` answers them
 /// wherever they fall.
 static DEVICE_CALLS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+/// The `widget-types` host API: the plugin registers its widget types on each connect,
+/// from a thread of its own, so `recv` answers them wherever they fall.
+static WIDGET_TYPE_CALLS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 
 /// What the host answers a `layouts` or `devices` call with.
 fn device_api_answer(api: &str, operation: &str, args: &Value) -> Value {
@@ -212,6 +215,16 @@ async fn recv(sock: &mut WebSocket, within: Duration) -> Option<Value> {
                     let _ = send(sock, reply).await;
                     continue;
                 }
+                if v["type"] == "host.invoke" && api == "widget-types" {
+                    let local = v["payload"]["arguments"]["widgetType"]["id"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let data = json!({"widgetTypeId": format!("{PLUGIN_ID}::{local}"), "providerId": PLUGIN_ID});
+                    WIDGET_TYPE_CALLS.lock().unwrap().push(v.clone());
+                    let reply = json!({"type":"host.result","id":id(),"correlationId":v["id"],"payload":{"data":data}});
+                    let _ = send(sock, reply).await;
+                    continue;
+                }
                 if icon_frame {
                     let ack = json!({"type":"asset.ack","id":id(),"correlationId":v["id"],
                         "payload":{"assetId":v["payload"]["assetId"],"accepted":true}});
@@ -313,7 +326,7 @@ async fn main() -> anyhow::Result<()> {
         let caps = req["capabilities"].as_array().cloned().unwrap_or_default();
         let of = |kind: &str| caps.iter().filter(|c| c["kind"] == kind).count();
         r.check(
-            "session request declares six actions, three variables, events, the icon, layouts, devices and ui",
+            "session request declares six actions, three variables, events, the icon, layouts, devices, ui and widget types",
             of("actions") == 6
                 && of("variables") == 3
                 && of("events") == 1
@@ -322,7 +335,17 @@ async fn main() -> anyhow::Result<()> {
                 && of("layout-provider") == 1
                 && of("device-provider") == 1
                 && of("ui") == 1
-                && caps.len() == 15,
+                && of("widget-type-provider") == 1
+                && caps.len() == 16,
+            req,
+        );
+        r.check(
+            "the widget type provider is declared at `provider`, capability version 1",
+            caps.iter().any(|c| {
+                c["kind"] == "widget-type-provider"
+                    && c["localId"] == "provider"
+                    && c["versionRange"] == json!({"minimum":1,"maximum":1})
+            }),
             req,
         );
         r.check(
@@ -781,11 +804,184 @@ async fn main() -> anyhow::Result<()> {
         recv(&mut sock, t).await.unwrap_or_default()
     };
     r.check(
-        "ui/describe offers dialogs at UI model version 4",
+        "ui/describe offers dialogs, widgets and previews at UI model version 4",
         res["payload"]["data"]
-            == json!({"surfaces":[{"kind":"dialog","sessionMode":"exclusive"}],"uiModelVersion":4}),
+            == json!({"surfaces":[{"kind":"dialog","sessionMode":"exclusive"},
+                                  {"kind":"widget","sessionMode":"shared"},
+                                  {"kind":"preview","sessionMode":"shared"}],"uiModelVersion":4}),
         &res,
     );
+
+    // --- a widget type: registered on connect, drawn through the `ui` kind
+    let res = {
+        send(
+            &mut sock,
+            invoke("widget-type-provider", "provider", "describe", json!({})),
+        )
+        .await?;
+        recv(&mut sock, t).await.unwrap_or_default()
+    };
+    let tile = &res["payload"]["data"]["widgetTypes"][0];
+    r.check(
+        "widget-type-provider/describe answers the plugin's name and its type",
+        res["payload"]["data"]["providerName"] == "Hello Rust"
+            && tile["id"] == "hello-tile"
+            && tile["defaultData"] == "{\"label\":\"Hello\"}"
+            && tile["hasConfiguration"] == false,
+        &res,
+    );
+    {
+        let calls = WIDGET_TYPE_CALLS.lock().unwrap().clone();
+        r.check(
+            "on connect the plugin registers its widget type",
+            calls.iter().any(|c| {
+                c["payload"]["operation"] == "register"
+                    && c["payload"]["arguments"]["widgetType"]["id"] == "hello-tile"
+            }),
+            format!("{calls:?}"),
+        );
+    }
+
+    let open = invoke(
+        "ui",
+        "provider",
+        "session.open",
+        json!({"sessionId":"w-1","surfaceKind":"widget","sessionMode":"shared",
+               "surfaceAttributes":{"widgetId":"widget-7","widgetType":format!("{PLUGIN_ID}::hello-tile"),
+                                    "data":{"label":"Hi"},"cornerRadius":0.12},
+               "uiModelVersion":4}),
+    );
+    send(&mut sock, open.clone()).await?;
+    // The view registers its picture while opening: the host asks for the bytes first.
+    let (mut registers, mut asset_kind, mut opened) = (vec![], String::new(), Value::Null);
+    let deadline = Instant::now() + t;
+    while opened.is_null() {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let Some(m) = recv(&mut sock, left).await else {
+            break;
+        };
+        if m["correlationId"] == open["id"] {
+            opened = m;
+        } else if m["type"] == "host.invoke" && m["payload"]["operation"] == "register-resource" {
+            let data = if registers.is_empty() {
+                json!({"uploadRequired":true})
+            } else {
+                json!({"resource":{"resourceId":"res-1","contentHash":m["payload"]["arguments"]["contentHash"],
+                                   "mediaType":"image/png","byteLength":600}})
+            };
+            registers.push(m.clone());
+            send(&mut sock, json!({"type":"host.result","id":id(),"correlationId":m["id"],"payload":{"data":data}})).await?;
+        } else if m["type"]
+            .as_str()
+            .is_some_and(|ty| ty.starts_with("asset."))
+        {
+            if m["type"] == "asset.begin" {
+                asset_kind = m["payload"]["kind"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+            }
+            let mut ack = json!({"type":"asset.ack","id":id(),"correlationId":m["id"],
+                                 "payload":{"assetId":m["payload"]["assetId"],"accepted":true}});
+            if m["type"] == "asset.chunk" {
+                ack["payload"]["index"] = m["payload"]["index"].clone();
+            }
+            send(&mut sock, ack).await?;
+        }
+    }
+    r.check(
+        "a widget of the type opens; its picture is registered, uploaded as a ui-resource when asked, and registered again",
+        opened["payload"]["data"]["accepted"] == true
+            && registers.len() == 2
+            && registers[0]["payload"]["arguments"]["name"] == "hello-tile"
+            && registers[0]["payload"]["arguments"]["mediaType"] == "image/png"
+            && registers[0]["payload"]["arguments"]["contentHash"]
+                .as_str()
+                .is_some_and(|h| h.starts_with("sha256:"))
+            && asset_kind == "ui-resource",
+        format!("{opened} {registers:?} {asset_kind}"),
+    );
+
+    send(
+        &mut sock,
+        invoke(
+            "ui",
+            "provider",
+            "session.snapshot",
+            json!({"sessionId":"w-1"}),
+        ),
+    )
+    .await?;
+    let got = collect(&mut sock, Duration::from_millis(500)).await;
+    let tree_call = got
+        .iter()
+        .find(|m| m["type"] == "host.invoke" && m["payload"]["operation"] == "snapshot")
+        .cloned()
+        .unwrap_or_default();
+    let root = &tree_call["payload"]["arguments"]["tree"]["root"];
+    r.check(
+        "the tile's tree claims press-start and press-end and shows the registered picture and its label",
+        root["type"] == "ui.button"
+            && root["properties"]["events"] == json!(["press-start", "press-end"])
+            && root["children"][0]["type"] == "ui.image"
+            && root["children"][0]["properties"]["source"]["resourceId"] == "res-1"
+            && root["children"][1]["properties"]["text"] == "Hi",
+        root,
+    );
+    send(&mut sock, json!({"type":"host.result","id":id(),"correlationId":tree_call["id"],"payload":{"data":{}}})).await?;
+
+    let mut labels = vec![];
+    for name in ["press-start", "press-end"] {
+        let ev = invoke(
+            "ui",
+            "provider",
+            "session.event",
+            json!({"sessionId":"w-1","nodeId":"tile","name":name,"clientId":"deck-1"}),
+        );
+        send(&mut sock, ev).await?;
+        let got = collect(&mut sock, Duration::from_millis(400)).await;
+        // press-start patches the label; press-end sends the whole tree again.
+        if let Some(m) = got.iter().find(|m| {
+            m["type"] == "host.invoke"
+                && matches!(
+                    m["payload"]["operation"].as_str(),
+                    Some("patch" | "snapshot")
+                )
+        }) {
+            let args = &m["payload"]["arguments"];
+            labels.push(match m["payload"]["operation"].as_str() {
+                Some("patch") => json!([
+                    "patch",
+                    args["patch"]["operations"][0]["properties"]["text"],
+                    args["patch"]["fromRevision"]
+                ]),
+                _ => json!([
+                    "tree",
+                    args["tree"]["root"]["children"][1]["properties"]["text"],
+                    args["tree"]["revision"]
+                ]),
+            });
+            send(&mut sock, json!({"type":"host.result","id":id(),"correlationId":m["id"],"payload":{"data":{}}})).await?;
+        }
+    }
+    r.check(
+        "press-start and press-end reach the tile, which sends every view of its widget a new tree",
+        labels == [json!(["tree", "…", 1]), json!(["tree", "Hi ×1", 2])],
+        format!("{labels:?}"),
+    );
+    send(
+        &mut sock,
+        invoke(
+            "ui",
+            "provider",
+            "session.close",
+            json!({"sessionId":"w-1"}),
+        ),
+    )
+    .await?;
+    let _ = recv(&mut sock, t).await;
 
     let inv = invoke(
         "actions",

@@ -59,6 +59,16 @@ impl UiNode {
         Self::new("ui.button", key)
     }
 
+    /// `ui.image`: a registered picture, fitted into a square box of `size`.
+    pub fn image(key: impl Into<String>, source: &super::UiResource) -> Self {
+        Self::new("ui.image", key).prop("source", source)
+    }
+
+    /// A button's backdrop: artwork drawn across its whole box behind the children.
+    pub fn source(self, source: &super::UiResource) -> Self {
+        self.prop("source", source)
+    }
+
     /// `ui.text`: one run of text.
     pub fn text(key: impl Into<String>, text: impl Into<String>) -> Self {
         Self::new("ui.text", key).prop("text", text.into())

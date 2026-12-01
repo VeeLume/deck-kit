@@ -192,13 +192,25 @@ impl Action for PickLight {
     }
 }
 
-/// Serves the plugin's dialogs.
-struct LightPicker;
+/// Serves the plugin's views: the light picker dialog and the tiles of the `hello-tile`
+/// widget type.
+struct HelloUi;
 
-impl UiProvider for LightPicker {
-    fn open(&self, _cx: &Context, surface: &UiSurface) -> Option<Box<dyn UiView>> {
-        // Decline a dialog this plugin does not have rather than guess.
-        (surface.view_id() == Some(LIGHT_PICKER))
+impl UiProvider for HelloUi {
+    fn surfaces(&self) -> Vec<UiSurfaceKind> {
+        vec![
+            UiSurfaceKind::dialog(),
+            UiSurfaceKind::new(surface_kinds::WIDGET, "shared"),
+            UiSurfaceKind::new(surface_kinds::PREVIEW, "shared"),
+        ]
+    }
+
+    fn open(&self, cx: &Context, surface: &UiSurface) -> Option<Box<dyn UiView>> {
+        if surface.is_widget_of(&cx.md().widget_type_id(HELLO_TILE)) {
+            return Some(Box::new(HelloTile::new(cx, surface)));
+        }
+        // Decline anything else this plugin does not have rather than guess.
+        (surface.is_dialog() && surface.view_id() == Some(LIGHT_PICKER))
             .then(|| Box::new(LightPickerView { hinted: false }) as Box<dyn UiView>)
     }
 }
@@ -238,6 +250,165 @@ impl UiView for LightPickerView {
         }
         self.hinted = true;
         UiUpdate::Patch(vec![PatchOp::set("picker.hint.text", "text", self.hint())])
+    }
+}
+
+// ---- a widget type: a tile the plugin draws -------------------------------------
+
+/// The widget type's local id: what every placed tile stores (qualified by the host).
+const HELLO_TILE: &str = "hello-tile";
+/// The tile's picture, registered as a UI resource under one name for every tile.
+const TILE_PNG: &[u8] = include_bytes!("bundle/tile.png");
+
+fn hello_tile_type() -> WidgetType {
+    WidgetType::new(HELLO_TILE, "Hello tile")
+        .description("A bulb and a label that count presses")
+        .default_data(json!({ "label": "Hello" }))
+        .data_schema(json!({ "type": "object", "properties": { "label": { "type": "string" } } }))
+}
+
+/// What each placed tile shows, by widget id. A widget has a view per viewer (the app, a
+/// web client, the renderer of a hardware deck's keys), so its state lives here, not in
+/// the view, and a change rebuilds every view of the widget.
+#[derive(Default)]
+pub struct TileStates(Mutex<std::collections::HashMap<String, TileState>>);
+
+#[derive(Default, Clone, Copy)]
+struct TileState {
+    presses: u32,
+    held: bool,
+}
+
+impl TileStates {
+    fn get(&self, widget: &str) -> TileState {
+        self.0
+            .lock()
+            .unwrap()
+            .get(widget)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn update(&self, widget: &str, f: impl FnOnce(&mut TileState)) {
+        f(self
+            .0
+            .lock()
+            .unwrap()
+            .entry(widget.to_string())
+            .or_default());
+    }
+}
+
+/// One view of a tile: its picture, its label, and the presses it claims (`press-start`
+/// and `press-end`, so the plugin can time a hold itself).
+struct HelloTile {
+    /// The placed widget; `None` for an editor preview or a picker card.
+    widget: Option<String>,
+    label: String,
+    art: Option<UiResource>,
+    /// A preview's own state: it has no widget to share it with.
+    local: TileState,
+}
+
+impl HelloTile {
+    fn new(cx: &Context, surface: &UiSurface) -> Self {
+        // Blocks, on the worker that opens the session; bytes the host already holds are
+        // not sent again, so every tile can ask.
+        let art = match cx
+            .md()
+            .register_ui_resource("hello-tile", TILE_PNG, "image/png")
+        {
+            Ok(art) => Some(art),
+            Err(e) => {
+                tracing::warn!(error = %e, "tile picture not registered; drawing text only");
+                None
+            }
+        };
+        let label = surface
+            .data_value("label")
+            .and_then(Value::as_str)
+            .unwrap_or("Hello")
+            .to_string();
+        let widget = surface.widget_id().map(str::to_string);
+        tracing::info!(
+            widget = widget.as_deref().unwrap_or("-"),
+            session = %surface.session_id,
+            kind = %surface.kind,
+            "tile session opened"
+        );
+        Self {
+            widget,
+            label,
+            art,
+            local: TileState::default(),
+        }
+    }
+
+    fn state(&self, cx: &Context) -> TileState {
+        match (&self.widget, cx.try_ext::<TileStates>()) {
+            (Some(widget), Some(states)) => states.get(widget),
+            _ => self.local,
+        }
+    }
+
+    fn caption(&self, cx: &Context) -> String {
+        match self.state(cx) {
+            TileState { held: true, .. } => "…".into(),
+            TileState { presses: 0, .. } => self.label.clone(),
+            TileState { presses: n, .. } => format!("{} ×{n}", self.label),
+        }
+    }
+}
+
+impl UiView for HelloTile {
+    fn tree(&mut self, cx: &Context) -> UiNode {
+        let mut tile = UiNode::button("tile")
+            .prop("justify", "center")
+            .prop("align", "center")
+            .gap(Length::basis(0.04))
+            .on("press-start")
+            .on("press-end");
+        if let Some(art) = &self.art {
+            tile = tile.child(UiNode::image("art", art).size(Length::basis(0.5)));
+        }
+        tile.child(UiNode::text("label", self.caption(cx)).size(Length::basis(0.16)))
+    }
+
+    fn event(&mut self, cx: &Context, event: &UiEvent, origin: &UiOrigin) -> UiUpdate {
+        tracing::info!(
+            widget = self.widget.as_deref().unwrap_or("-"),
+            event = %event.name,
+            client = origin.client_id().unwrap_or("-"),
+            "tile event"
+        );
+        let change = |s: &mut TileState| match event.name.as_str() {
+            "press-start" => s.held = true,
+            "press-end" => {
+                s.held = false;
+                s.presses += 1;
+            }
+            _ => {}
+        };
+        match (&self.widget, cx.try_ext::<TileStates>()) {
+            // Every view of the widget shows the change, this one included.
+            (Some(widget), Some(states)) => {
+                states.update(widget, change);
+                cx.md().rebuild_widget(cx, widget);
+                UiUpdate::None
+            }
+            _ => {
+                change(&mut self.local);
+                UiUpdate::Rebuild
+            }
+        }
+    }
+
+    fn closed(&mut self, _cx: &Context, reason: Option<&str>) {
+        tracing::info!(
+            widget = self.widget.as_deref().unwrap_or("-"),
+            reason = reason.unwrap_or("-"),
+            "tile session closed"
+        );
     }
 }
 
@@ -656,7 +827,8 @@ fn main() -> anyhow::Result<()> {
         .add_action(ToggleLight)
         .add_action(PickTrack)
         .add_action(PickLight)
-        .ui_provider(LightPicker)
+        .ui_provider(HelloUi)
+        .add_widget_type(hello_tile_type())
         .add_action(PressPadKey)
         .add_layout(pad_layout())
         .device_provider(PadProvider)
@@ -670,6 +842,7 @@ fn main() -> anyhow::Result<()> {
         // Macro Deck only
         .add_extension(Arc::new(Dimmer(Mutex::new(80.0))))
         .add_extension(Arc::new(PadKeys::default()))
+        .add_extension(Arc::new(TileStates::default()))
         .set_hooks(hooks);
     run_plugin(plugin)
 }

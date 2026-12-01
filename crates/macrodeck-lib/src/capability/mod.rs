@@ -13,6 +13,7 @@ pub(crate) mod layouts;
 pub(crate) mod setup;
 pub(crate) mod ui;
 pub(crate) mod variables;
+pub(crate) mod widget_types;
 
 use deck_core::Context;
 use serde::de::DeserializeOwned;

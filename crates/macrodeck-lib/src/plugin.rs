@@ -10,6 +10,7 @@ use crate::capability::layouts::Layout;
 use crate::capability::setup::SetupFlowProvider;
 use crate::capability::ui::UiProvider;
 use crate::capability::variables::VariableProvider;
+use crate::capability::widget_types::WidgetType;
 use crate::hooks::AppHooks;
 
 /// The assembled plugin: actions, variables, adapters, hooks, and extensions.
@@ -23,6 +24,7 @@ pub struct Plugin {
     pub(crate) layouts: Vec<Layout>,
     pub(crate) devices: Option<Arc<dyn DeviceProvider>>,
     pub(crate) ui: Option<Arc<dyn UiProvider>>,
+    pub(crate) widget_types: Vec<WidgetType>,
     pub(crate) adapters: Vec<Arc<dyn Adapter + Send + Sync>>,
     pub(crate) exts: Extensions,
     pub(crate) hooks: AppHooks,
@@ -40,6 +42,7 @@ impl Default for Plugin {
             layouts: vec![],
             devices: None,
             ui: None,
+            widget_types: vec![],
             adapters: vec![],
             exts: Extensions::new(),
             hooks: AppHooks::new(),
@@ -127,6 +130,16 @@ impl Plugin {
     /// one; a later call replaces it.
     pub fn ui_provider<P: UiProvider>(mut self, provider: P) -> Self {
         self.ui = Some(Arc::new(provider));
+        self
+    }
+
+    /// Offer a kind of deck tile (the `widget-type-provider` kind). The runtime registers
+    /// it with every session; the tiles are drawn by the [`ui_provider`](Self::ui_provider),
+    /// which declares the `widget` surface and builds a view for each widget. A type only
+    /// known later goes through `cx.md().register_widget_type(..)`, in a plugin that has
+    /// at least one here (without one the kind is not declared).
+    pub fn add_widget_type(mut self, widget_type: WidgetType) -> Self {
+        self.widget_types.push(widget_type);
         self
     }
 

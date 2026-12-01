@@ -57,12 +57,14 @@ pub use crate::capability::setup::{
 pub use crate::capability::ui::style as ui_style;
 pub use crate::capability::ui::{
     Direction, Length, Modal, ModalOutcome, PatchOp, TextRole, TextWeight, UiEvent, UiNode,
-    UiOrigin, UiProvider, UiSurface, UiSurfaceKind, UiUpdate, UiView, session_modes, surface_kinds,
+    UiOrigin, UiProvider, UiResource, UiSurface, UiSurfaceKind, UiUpdate, UiView, session_modes,
+    surface_kinds,
 };
 pub use crate::capability::variables::{
     VariableDefinition, VariableProvider, VariableReading, VariableType, VariableValue,
     WriteResult, semantic_kind,
 };
+pub use crate::capability::widget_types::{WidgetType, WidgetTypeRegistration};
 pub use crate::context::{Context, Extensions, MdContextExt};
 pub use crate::hooks::{AppHooks, HookEvent, HookFn};
 pub use crate::host_log::{HostLogLayer, host_log_layer, init, init_with};
@@ -94,12 +96,14 @@ pub mod prelude {
     };
     pub use crate::capability::ui::{
         Direction, Length, Modal, ModalOutcome, PatchOp, TextRole, TextWeight, UiEvent, UiNode,
-        UiOrigin, UiProvider, UiSurface, UiUpdate, UiView,
+        UiOrigin, UiProvider, UiResource, UiSurface, UiSurfaceKind, UiUpdate, UiView,
+        surface_kinds,
     };
     pub use crate::capability::variables::{
         VariableDefinition, VariableProvider, VariableReading, VariableType, VariableValue,
         WriteResult, semantic_kind,
     };
+    pub use crate::capability::widget_types::WidgetType;
     pub use crate::context::{Context, Extensions, MdContextExt};
     pub use crate::hooks::{AppHooks, HookEvent};
     pub use crate::host_log::{init, init_with};

@@ -8,9 +8,11 @@ pub(crate) mod asset_kinds {
     pub(crate) const ICON: &str = "icon";
     /// A button icon an action provides.
     pub(crate) const ACTION_ICON: &str = "action-icon";
+    /// An image a UI tree shows (`ui/register-resource`).
+    pub(crate) const UI_RESOURCE: &str = "ui-resource";
 
     #[cfg(test)]
-    pub(crate) const ALL: &[&str] = &[ICON, ACTION_ICON];
+    pub(crate) const ALL: &[&str] = &[ICON, ACTION_ICON, UI_RESOURCE];
 }
 
 /// The asset kinds the host sends this crate over `host.asset.*`: an icon of a device's
@@ -53,6 +55,10 @@ pub(crate) mod host_ops {
     pub(crate) const UI_ORIGIN_REPORT_FAILURE: HostOp = op("ui", "origin.report-failure");
     pub(crate) const UI_ORIGIN_SHOW_MODAL: HostOp = op("ui", "origin.show-modal");
     pub(crate) const UI_ORIGIN_OPEN_URL: HostOp = op("ui", "origin.open-url");
+    pub(crate) const UI_REGISTER_RESOURCE: HostOp = op("ui", "register-resource");
+    pub(crate) const UI_REMOVE_RESOURCE: HostOp = op("ui", "remove-resource");
+    pub(crate) const WIDGET_TYPES_REGISTER: HostOp = op("widget-types", "register");
+    pub(crate) const WIDGET_TYPES_UNREGISTER: HostOp = op("widget-types", "unregister");
     pub(crate) const CONFIG_ENTRIES: HostOp = op(super::host_apis::CONFIG, "entries");
     pub(crate) const CONFIG_GET_STRING: HostOp = op(super::host_apis::CONFIG, "get-string");
     pub(crate) const CONFIG_GET_SECRET: HostOp = op(super::host_apis::CONFIG, "get-secret");
@@ -85,6 +91,10 @@ pub(crate) mod host_ops {
         UI_ORIGIN_REPORT_FAILURE,
         UI_ORIGIN_SHOW_MODAL,
         UI_ORIGIN_OPEN_URL,
+        UI_REGISTER_RESOURCE,
+        UI_REMOVE_RESOURCE,
+        WIDGET_TYPES_REGISTER,
+        WIDGET_TYPES_UNREGISTER,
         CONFIG_ENTRIES,
         CONFIG_GET_STRING,
         CONFIG_GET_SECRET,
