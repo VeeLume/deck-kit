@@ -830,6 +830,12 @@ async fn main() -> anyhow::Result<()> {
             && tile["hasConfiguration"] == false,
         &res,
     );
+    r.check(
+        "the tile type declares a default Short Press action of the plugin's own, so hardware decks press it",
+        tile["defaultShortPressAction"]
+            == json!({"actionId": "say-hello", "parameters": {"name": "tile"}}),
+        tile,
+    );
     {
         let calls = WIDGET_TYPE_CALLS.lock().unwrap().clone();
         r.check(

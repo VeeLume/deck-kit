@@ -16,6 +16,7 @@ pub(crate) mod registry;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// A kind of deck tile the plugin offers (`WidgetTypeDescriptorDto`).
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -33,6 +34,17 @@ pub struct WidgetType {
     data_schema: Option<String>,
     has_configuration: bool,
     supports_flows: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_short_press_action: Option<DefaultAction>,
+}
+
+/// `WidgetDefaultActionDto`: one of the plugin's own actions, with text parameters.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DefaultAction {
+    action_id: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    parameters: BTreeMap<String, String>,
 }
 
 impl WidgetType {
@@ -47,6 +59,7 @@ impl WidgetType {
             data_schema: None,
             has_configuration: false,
             supports_flows: false,
+            default_short_press_action: None,
         }
     }
 
@@ -77,6 +90,39 @@ impl WidgetType {
     /// A press the tree does not claim runs the user's flows from the data's `flows` key.
     pub fn supports_flows(mut self) -> Self {
         self.supports_flows = true;
+        self
+    }
+
+    /// Run one of the plugin's own actions (its local id) when a widget is short-pressed
+    /// and the tree does not claim the press, unless the user gave the widget a Short Press
+    /// action of their own. It runs like an action of the widget's own flow, on every
+    /// client.
+    ///
+    /// **This is also what makes hardware decks press the tile.** A device plugin sends
+    /// only the press kinds the host advertises for a widget, and the host advertises them
+    /// for a provider's tile only when its flows have a press trigger or its type declares
+    /// a default Short Press action. A tile whose tree handles presses itself (claiming
+    /// `press-start` / `press-end`) declares one so hardware presses reach the tree; a
+    /// claimed press never runs it.
+    pub fn default_short_press(mut self, action_id: impl Into<String>) -> Self {
+        self.default_short_press_action = Some(DefaultAction {
+            action_id: action_id.into(),
+            parameters: BTreeMap::new(),
+        });
+        self
+    }
+
+    /// A parameter of the [`default_short_press`](Self::default_short_press) action, as
+    /// text (typed from the action's declared parameter; a template is resolved). A
+    /// parameter left out takes its declared default.
+    pub fn default_short_press_param(
+        mut self,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        if let Some(action) = &mut self.default_short_press_action {
+            action.parameters.insert(name.into(), value.into());
+        }
         self
     }
 
@@ -111,6 +157,30 @@ mod tests {
             json!({ "id": "tile", "name": "Tile", "defaultData": "{\"label\":\"Hi\"}",
                     "dataSchema": "{\"type\":\"object\"}", "hasConfiguration": true,
                     "supportsFlows": false })
+        );
+    }
+
+    #[test]
+    fn a_default_short_press_names_an_own_action_with_text_parameters() {
+        let t = WidgetType::new("tile", "Tile")
+            .default_short_press("toggle")
+            .default_short_press_param("room", "kitchen");
+        assert_eq!(
+            serde_json::to_value(&t).unwrap()["defaultShortPressAction"],
+            json!({ "actionId": "toggle", "parameters": { "room": "kitchen" } })
+        );
+        let bare = WidgetType::new("tile", "Tile").default_short_press("toggle");
+        assert_eq!(
+            serde_json::to_value(&bare).unwrap()["defaultShortPressAction"],
+            json!({ "actionId": "toggle" })
+        );
+        // A parameter without an action has nothing to belong to.
+        let orphan = WidgetType::new("tile", "Tile").default_short_press_param("room", "x");
+        assert!(
+            serde_json::to_value(&orphan)
+                .unwrap()
+                .get("defaultShortPressAction")
+                .is_none()
         );
     }
 }

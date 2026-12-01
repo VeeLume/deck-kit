@@ -328,12 +328,6 @@ impl SurfaceWidget {
     pub fn supports(&self, kind: InteractionKind) -> bool {
         self.supported_interactions.iter().any(|k| k == kind.name())
     }
-
-    /// Whether a plugin or integration serves this tile (a widget type of its own, named
-    /// `provider::type`): its UI tree may claim a press it does not advertise.
-    pub fn is_served(&self) -> bool {
-        self.widget_type.contains("::")
-    }
 }
 
 /// `DeviceSurfaceAppearance`: how a widget looks, with labels resolved and localized.

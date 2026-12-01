@@ -135,11 +135,8 @@ impl MdClient {
     ///
     /// The runtime finds the widget there on the session's current surface and sends what
     /// it reacts to: a `Press`, to be followed by [`device_key_up`](Self::device_key_up),
-    /// or a `ShortPress` for a widget that only takes whole presses. A tile a plugin or
-    /// integration serves (its type is qualified, `provider::type`) gets a `Press` even
-    /// when it advertises nothing: the host asks the tile's own UI tree, which may claim
-    /// the press, and advertises only what the tile's flows give it. `Ok(None)`: no open
-    /// session, no widget on that key, or a built-in one that reacts to no press.
+    /// or a `ShortPress` for a widget that only takes whole presses. `Ok(None)`: no open
+    /// session, no widget on that key, or one that reacts to no press.
     pub fn device_key_down(
         &self,
         session_id: &str,
@@ -153,7 +150,7 @@ impl MdClient {
         let Some(widget) = surface.widget_at(row, column) else {
             return Ok(None);
         };
-        let kind = if widget.supports(InteractionKind::Press) || widget.is_served() {
+        let kind = if widget.supports(InteractionKind::Press) {
             session.hold(row, column, &widget.id);
             InteractionKind::Press
         } else if widget.supports(InteractionKind::ShortPress) {

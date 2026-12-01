@@ -440,24 +440,4 @@ mod tests {
         assert_eq!(r.client.device_key_up("s1", 0, 0), Ok(None), "nothing held");
         assert_eq!(r.client.device_key_down("gone", 0, 0), Ok(None));
     }
-
-    #[test]
-    fn a_served_tile_gets_the_press_it_does_not_advertise() {
-        let (r, _, cx) = registry(false);
-        let open = json!({ "sessionId": "s1", "deviceId": "g", "providerDeviceId": "SERIAL-1" });
-        call(&r, &cx, "provider", "session.open", open);
-        let surface = json!({ "sessionId": "s1", "surface": { "revision": 1,
-            "layout": { "rows": 1, "columns": 1 },
-            "widgets": [
-                { "id": "tile", "type": "com.example.tiles::tile", "positionX": 0, "positionY": 0,
-                  "width": 1, "height": 1, "supportedInteractions": [] },
-            ] } });
-        call(&r, &cx, "provider", "session.surface", surface);
-        // Sent (and refused here only because no session is open), then held for the release.
-        assert!(r.client.device_key_down("s1", 0, 0).is_err());
-        assert!(
-            r.client.device_key_up("s1", 0, 0).is_err(),
-            "the release follows"
-        );
-    }
 }

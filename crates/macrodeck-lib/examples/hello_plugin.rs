@@ -265,6 +265,11 @@ fn hello_tile_type() -> WidgetType {
         .description("A bulb and a label that count presses")
         .default_data(json!({ "label": "Hello" }))
         .data_schema(json!({ "type": "object", "properties": { "label": { "type": "string" } } }))
+        // Makes Macro Deck advertise presses for the tile, so hardware decks send them. The
+        // tile's tree claims every press (press-start / press-end), so this never runs; it
+        // would only for a press the tree does not answer.
+        .default_short_press(SayHello::ID)
+        .default_short_press_param("name", "tile")
 }
 
 /// What each placed tile shows, by widget id. A widget has a view per viewer (the app, a
