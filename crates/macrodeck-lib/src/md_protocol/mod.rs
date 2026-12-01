@@ -21,6 +21,7 @@ pub(crate) use catalog::{HostOp, asset_kinds, host_apis, host_ops};
 use crate::capability::devices::hub::DeviceHub;
 use crate::capability::layouts::catalog::LayoutCatalog;
 use crate::capability::ui::hub::UiHub;
+use crate::capability::widget_types::catalog::WidgetTypeCatalog;
 
 use crossbeam_channel::{Sender, bounded};
 use serde::Serialize;
@@ -54,6 +55,8 @@ struct Inner {
     devices: DeviceHub,
     /// The UI sessions and the modals being waited on (the `ui` kind).
     ui: UiHub,
+    /// The widget types the plugin offers (the `widget-type-provider` kind).
+    widget_types: WidgetTypeCatalog,
 }
 
 /// Handle for plugin → host calls. Cheap to clone; survives reconnects.
@@ -87,6 +90,10 @@ impl MdClient {
 
     pub(crate) fn ui_hub(&self) -> &UiHub {
         &self.inner.ui
+    }
+
+    pub(crate) fn widget_type_catalog(&self) -> &WidgetTypeCatalog {
+        &self.inner.widget_types
     }
 
     /// The version of a capability kind (`"device-provider"`) the host agreed to serve in

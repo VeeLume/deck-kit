@@ -56,12 +56,16 @@ pub use crate::capability::setup::{
 /// The sizes and colours of the default-styled nodes (`UiNode::choice`, `::heading`, …).
 pub use crate::capability::ui::style as ui_style;
 pub use crate::capability::ui::{
-    Direction, Length, Modal, ModalOutcome, PatchOp, TextRole, TextWeight, UiEvent, UiNode,
-    UiOrigin, UiProvider, UiSurface, UiSurfaceKind, UiUpdate, UiView, session_modes, surface_kinds,
+    Align, ConfigEntryPoint, Direction, Justify, Length, Modal, ModalOutcome, PatchOp, SessionMode,
+    SurfaceKind, TextRole, TextWeight, UiEvent, UiEventKind, UiNode, UiOrigin, UiProvider,
+    UiResource, UiSurface, UiSurfaceKind, UiUpdate, UiView,
 };
 pub use crate::capability::variables::{
     VariableDefinition, VariableProvider, VariableReading, VariableType, VariableValue,
     WriteResult, semantic_kind,
+};
+pub use crate::capability::widget_types::{
+    StoredWidget, TilePresses, WidgetConfig, WidgetType, WidgetTypeRegistration,
 };
 pub use crate::context::{Context, Extensions, MdContextExt};
 pub use crate::hooks::{AppHooks, HookEvent, HookFn};
@@ -93,13 +97,15 @@ pub mod prelude {
         SetupFlowProvider,
     };
     pub use crate::capability::ui::{
-        Direction, Length, Modal, ModalOutcome, PatchOp, TextRole, TextWeight, UiEvent, UiNode,
-        UiOrigin, UiProvider, UiSurface, UiUpdate, UiView,
+        Align, Direction, Justify, Length, Modal, ModalOutcome, PatchOp, SessionMode, SurfaceKind,
+        TextRole, TextWeight, UiEvent, UiEventKind, UiNode, UiOrigin, UiProvider, UiResource,
+        UiSurface, UiSurfaceKind, UiUpdate, UiView,
     };
     pub use crate::capability::variables::{
         VariableDefinition, VariableProvider, VariableReading, VariableType, VariableValue,
         WriteResult, semantic_kind,
     };
+    pub use crate::capability::widget_types::{TilePresses, WidgetConfig, WidgetType};
     pub use crate::context::{Context, Extensions, MdContextExt};
     pub use crate::hooks::{AppHooks, HookEvent};
     pub use crate::host_log::{init, init_with};

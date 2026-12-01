@@ -26,6 +26,7 @@ use crate::capability::layouts::registry::LayoutRegistry;
 use crate::capability::setup::registry::SetupRegistry;
 use crate::capability::ui::registry::UiRegistry;
 use crate::capability::variables::registry::VariableRegistry;
+use crate::capability::widget_types::registry::WidgetTypeRegistry;
 use crate::context::{MdContextExt, MdPlatform};
 use crate::health::{self, Info, SessionStatus};
 use crate::hooks::{AppHooks, HookEvent};
@@ -63,6 +64,11 @@ pub(crate) fn run(plugin: Plugin, cfg: LaunchConfig) -> anyhow::Result<()> {
     let offers_layouts = !plugin.layouts.is_empty() || plugin.devices.is_some();
     for layout in plugin.layouts {
         client.layout_catalog().put(layout);
+    }
+    client.widget_type_catalog().bind(&cfg.plugin_id);
+    let offers_widget_types = !plugin.widget_types.is_empty();
+    for widget_type in plugin.widget_types {
+        client.widget_type_catalog().put(widget_type);
     }
     let platform = Arc::new(MdPlatform {
         client: client.clone(),
@@ -123,6 +129,10 @@ pub(crate) fn run(plugin: Plugin, cfg: LaunchConfig) -> anyhow::Result<()> {
     }
     if let Some(provider) = plugin.ui {
         capabilities.push(Arc::new(UiRegistry::new(client.clone(), provider)));
+    }
+    if offers_widget_types {
+        let widget_types = WidgetTypeRegistry::new(client.clone(), name.clone());
+        capabilities.push(Arc::new(widget_types));
     }
     if offers_layouts {
         capabilities.push(Arc::new(LayoutRegistry::new(client.clone(), name.clone())));

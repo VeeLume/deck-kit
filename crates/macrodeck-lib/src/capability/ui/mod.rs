@@ -18,10 +18,13 @@ pub(crate) mod ops;
 pub(crate) mod registry;
 pub mod style;
 mod tree;
+mod vocab;
 
-pub use tree::{Direction, Length, PatchOp, TextRole, TextWeight, UiNode};
+pub use tree::{Align, Direction, Justify, Length, PatchOp, TextRole, TextWeight, UiNode};
+pub use vocab::{ConfigEntryPoint, SessionMode, SurfaceKind, UiEventKind};
 
 use deck_core::Context;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::capability::actions::CancelToken;
@@ -78,38 +81,34 @@ pub enum UiUpdate {
 /// A surface kind and how its sessions are shared, as the provider declares it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiSurfaceKind {
-    pub kind: String,
-    pub session_mode: String,
+    pub kind: SurfaceKind,
+    pub session_mode: SessionMode,
 }
 
 impl UiSurfaceKind {
-    pub fn new(kind: impl Into<String>, session_mode: impl Into<String>) -> Self {
-        Self {
-            kind: kind.into(),
-            session_mode: session_mode.into(),
-        }
+    pub fn new(kind: SurfaceKind, session_mode: SessionMode) -> Self {
+        Self { kind, session_mode }
     }
 
     /// A modal dialog, owned by one client.
     pub fn dialog() -> Self {
-        Self::new(surface_kinds::DIALOG, session_modes::EXCLUSIVE)
+        Self::new(SurfaceKind::Dialog, SessionMode::Exclusive)
     }
-}
 
-/// Surface kinds (an open vocabulary).
-pub mod surface_kinds {
-    pub const DIALOG: &str = "dialog";
-    pub const WIDGET: &str = "widget";
-    pub const CONFIG: &str = "config";
-    pub const PAGE: &str = "page";
-}
+    /// The tiles of the plugin's widget types, shared by every client showing one.
+    pub fn widget() -> Self {
+        Self::new(SurfaceKind::Widget, SessionMode::Shared)
+    }
 
-/// Session modes.
-pub mod session_modes {
-    /// One client; the tree may carry what that person entered.
-    pub const EXCLUSIVE: &str = "exclusive";
-    /// Every client showing the surface sees the same tree.
-    pub const SHARED: &str = "shared";
+    /// A widget in the editor, and the picker card.
+    pub fn preview() -> Self {
+        Self::new(SurfaceKind::Preview, SessionMode::Shared)
+    }
+
+    /// A configuration form (a widget type's, with [`WidgetConfig`](crate::WidgetConfig)).
+    pub fn config() -> Self {
+        Self::new(SurfaceKind::Config, SessionMode::Exclusive)
+    }
 }
 
 /// The surface a session is opened for.
@@ -117,32 +116,110 @@ pub mod session_modes {
 pub struct UiSurface {
     /// Host-issued; names the session in [`MdClient::rebuild_ui`].
     pub session_id: String,
-    pub kind: String,
-    pub session_mode: String,
-    /// What the host says about the surface: for a dialog `modalId`, `viewId`, `data`,
-    /// `culture`, `hourCycle`.
+    pub kind: SurfaceKind,
+    pub session_mode: SessionMode,
+    /// Everything the host says about the surface, as sent. The accessors below read the
+    /// attributes this crate knows.
     pub attributes: Map<String, Value>,
     /// The UI model version the session is served at.
     pub ui_model_version: i32,
+    /// The known attributes, read once.
+    known: ops::SurfaceAttributes,
 }
 
 impl UiSurface {
+    pub(crate) fn new(
+        session_id: String,
+        kind: SurfaceKind,
+        session_mode: SessionMode,
+        attributes: Map<String, Value>,
+        ui_model_version: i32,
+    ) -> Self {
+        let known = ops::SurfaceAttributes::read(&attributes);
+        Self {
+            session_id,
+            kind,
+            session_mode,
+            attributes,
+            ui_model_version,
+            known,
+        }
+    }
+
     pub fn is_dialog(&self) -> bool {
-        self.kind == surface_kinds::DIALOG
+        self.kind == SurfaceKind::Dialog
     }
 
     /// Which of the plugin's dialogs to build ([`Modal::new`]'s `view_id`).
     pub fn view_id(&self) -> Option<&str> {
-        self.attr_str("viewId")
+        self.known.view_id.as_deref()
     }
 
     pub fn modal_id(&self) -> Option<&str> {
-        self.attr_str("modalId")
+        self.known.modal_id.as_deref()
     }
 
-    /// What the opener passed with [`Modal::data`].
+    /// Which form a `config` surface is for.
+    pub fn entry_point(&self) -> Option<&ConfigEntryPoint> {
+        self.known.entry_point.as_ref()
+    }
+
+    /// Whether this `widget` or `preview` surface draws the widget type with this qualified
+    /// id (`cx.md().widget_type_id("tile")`).
+    pub fn is_widget_of(&self, widget_type_id: &str) -> bool {
+        matches!(self.kind, SurfaceKind::Widget | SurfaceKind::Preview)
+            && self.widget_type() == Some(widget_type_id)
+    }
+
+    /// Whether this is the `config` surface (`widget-config` entry point) of the widget type
+    /// with this qualified id: serve its form, usually [`WidgetConfig::view`](crate::WidgetConfig::view).
+    pub fn is_widget_config_of(&self, widget_type_id: &str) -> bool {
+        self.kind == SurfaceKind::Config
+            && self.entry_point() == Some(&ConfigEntryPoint::WidgetConfig)
+            && self.widget_type() == Some(widget_type_id)
+    }
+
+    /// The widget's data: on a `widget` or `preview` surface the stored (or draft) data, on
+    /// a configuration surface the draft being edited. Empty when absent.
+    pub fn widget_data(&self) -> Map<String, Value> {
+        self.known.widget_data().cloned().unwrap_or_default()
+    }
+
+    /// The widget a `widget` or configuration surface is for; `None` for a preview or an
+    /// unsaved widget.
+    pub fn widget_id(&self) -> Option<&str> {
+        self.known.widget_id.as_deref()
+    }
+
+    /// The qualified widget type id of a widget, preview or configuration surface.
+    pub fn widget_type(&self) -> Option<&str> {
+        self.known.widget_type.as_deref()
+    }
+
+    /// A picker card: draw a representative sample, without reading anything live.
+    pub fn is_sample(&self) -> bool {
+        self.known.sample == Some(true)
+    }
+
+    /// The corner radius the tile is drawn with, in reference pixels: the folder's, else
+    /// the profile's default. A surface that states none (a preview) answers the default.
+    pub fn corner_radius(&self) -> i32 {
+        self.known
+            .corner_radius
+            .unwrap_or(tree::DEFAULT_CORNER_RADIUS)
+    }
+
+    /// The padding a tile keeps so its content clears its rounded corner
+    /// ([`Length::widget_safe_area`] of [`corner_radius`](Self::corner_radius)): put it on
+    /// the tile's root.
+    pub fn safe_area(&self) -> Length {
+        Length::widget_safe_area(self.corner_radius())
+    }
+
+    /// For a dialog, what the opener passed with [`Modal::data`]; for a widget or preview,
+    /// the widget's stored (or draft) data.
     pub fn data(&self) -> Option<&Map<String, Value>> {
-        self.attributes.get("data").and_then(Value::as_object)
+        self.known.data.as_ref()
     }
 
     /// One value of [`data`](Self::data).
@@ -152,27 +229,22 @@ impl UiSurface {
 
     /// The language the person reads Macro Deck in (`de`). An older host sends none.
     pub fn culture(&self) -> Option<&str> {
-        self.attr_str("culture")
+        self.known.culture.as_deref()
     }
 
     /// `h12` or `h23`, following the person's time format setting.
     pub fn hour_cycle(&self) -> Option<&str> {
-        self.attr_str("hourCycle")
-    }
-
-    fn attr_str(&self, key: &str) -> Option<&str> {
-        self.attributes.get(key).and_then(Value::as_str)
+        self.known.hour_cycle.as_deref()
     }
 }
 
 /// A client acted on a node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiEvent {
-    /// The composed id (`picker.devices.dev-7`).
+    /// The node's id: a composed path (`picker.devices.dev-7`), or an input's data key.
     pub node_id: String,
-    /// `press`, `change`, …
-    pub name: String,
-    /// The event's payload, if it has one (a slider's level, …).
+    pub kind: UiEventKind,
+    /// The event's payload, if it has one (an input's new value, a filter text, …).
     pub data: Option<Value>,
     /// The tree revision the client acted on.
     pub revision: Option<i64>,
@@ -261,6 +333,24 @@ impl std::fmt::Debug for UiOrigin {
             .field("session_id", &self.session_id)
             .field("client_id", &self.client_id)
             .finish_non_exhaustive()
+    }
+}
+
+/// A handle to an image Macro Deck serves (`UiResourceHandleDto`), from
+/// [`MdClient::register_ui_resource`]. A tree references it instead of carrying bytes;
+/// clients cache the bytes by `content_hash`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiResource {
+    pub resource_id: String,
+    pub content_hash: String,
+    pub media_type: String,
+    pub byte_length: i64,
+}
+
+impl From<&UiResource> for Value {
+    fn from(r: &UiResource) -> Self {
+        serde_json::to_value(r).expect("a resource handle serializes")
     }
 }
 

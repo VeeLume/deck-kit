@@ -11,14 +11,13 @@
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use deck_core::Context;
-use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::tree::patch_to_wire;
-use super::{ModalOutcome, UiEvent, UiOrigin, UiSurface, UiUpdate, UiView};
+use super::tree::{WirePatch, WireTree, patch_to_wire};
+use super::{ModalOutcome, UiEvent, UiOrigin, UiResource, UiSurface, UiUpdate, UiView};
 use crate::capability::actions::CancelToken;
 use crate::md_protocol::MdClient;
 
@@ -31,6 +30,17 @@ pub(crate) struct UiHub {
     /// By session id.
     sessions: Mutex<HashMap<String, Arc<UiSession>>>,
     modals: Mutex<Modals>,
+    /// The resources the plugin registered, by name: Macro Deck drops them with the plugin
+    /// session, so they are registered again on every session.
+    resources: Mutex<HashMap<String, KeptResource>>,
+}
+
+/// A registered resource: its bytes (to register it again) and the handle last answered.
+#[derive(Clone)]
+pub(crate) struct KeptResource {
+    pub bytes: Arc<[u8]>,
+    pub media_type: String,
+    pub handle: UiResource,
 }
 
 #[derive(Default)]
@@ -57,12 +67,53 @@ impl UiHub {
         self.sessions.lock().unwrap().remove(session_id)
     }
 
+    /// The open sessions that show the widget `widget_id` (one per viewer: the app, a web
+    /// client, the renderer of a hardware deck's keys).
+    pub(crate) fn sessions_of_widget(&self, widget_id: &str) -> Vec<Arc<UiSession>> {
+        let sessions = self.sessions.lock().unwrap();
+        sessions
+            .values()
+            .filter(|s| s.surface.widget_id() == Some(widget_id))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn all(&self) -> Vec<Arc<UiSession>> {
+        self.sessions.lock().unwrap().values().cloned().collect()
+    }
+
     pub(crate) fn take_all(&self) -> Vec<Arc<UiSession>> {
         self.sessions
             .lock()
             .unwrap()
             .drain()
             .map(|(_, s)| s)
+            .collect()
+    }
+
+    // ---- resources ----------------------------------------------------------
+
+    pub(crate) fn keep_resource(&self, name: &str, kept: KeptResource) {
+        self.resources
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), kept);
+    }
+
+    pub(crate) fn forget_resource(&self, name: &str) {
+        self.resources.lock().unwrap().remove(name);
+    }
+
+    pub(crate) fn resource(&self, name: &str) -> Option<UiResource> {
+        let resources = self.resources.lock().unwrap();
+        resources.get(name).map(|k| k.handle.clone())
+    }
+
+    pub(crate) fn kept_resources(&self) -> Vec<(String, KeptResource)> {
+        let resources = self.resources.lock().unwrap();
+        resources
+            .iter()
+            .map(|(n, k)| (n.clone(), k.clone()))
             .collect()
     }
 
@@ -133,8 +184,8 @@ impl UiHub {
 
 /// What a session sends, in order, from its own thread.
 enum Outbound {
-    Snapshot(Value),
-    Patch(Value),
+    Snapshot(WireTree),
+    Patch(WirePatch),
     Fault {
         code: &'static str,
         message: String,
@@ -234,7 +285,7 @@ impl UiSession {
             Err(_) => self.fault(
                 &mut state,
                 fault_codes::PROVIDER_FAULTED,
-                format!("the view panicked on '{}'", event.name),
+                format!("the view panicked on '{}'", event.kind),
             ),
         }
     }
@@ -274,15 +325,7 @@ impl UiSession {
         };
         match root.to_wire(None) {
             Ok(root) => {
-                let tree = json!({
-                    "revision": state.revision,
-                    "surface": {
-                        "kind": self.surface.kind,
-                        "sessionMode": self.surface.session_mode,
-                        "attributes": self.surface.attributes,
-                    },
-                    "root": root,
-                });
+                let tree = WireTree::new(state.revision, &self.surface, root);
                 let _ = self.out.send(Outbound::Snapshot(tree));
             }
             Err(e) => self.fault(state, fault_codes::INVALID_TREE, e),
@@ -301,8 +344,8 @@ impl UiSession {
 fn send_loop(client: &MdClient, session_id: &str, rx: &Receiver<Outbound>) {
     while let Ok(item) = rx.recv() {
         let sent = match item {
-            Outbound::Snapshot(tree) => client.ui_snapshot(session_id, tree),
-            Outbound::Patch(patch) => client.ui_patch(session_id, patch),
+            Outbound::Snapshot(tree) => client.ui_snapshot(session_id, &tree),
+            Outbound::Patch(patch) => client.ui_patch(session_id, &patch),
             Outbound::Fault { code, message } => client.ui_fault(session_id, code, &message),
             Outbound::Flush(done) => {
                 let _ = done.send(());
@@ -320,7 +363,8 @@ fn send_loop(client: &MdClient, session_id: &str, rx: &Receiver<Outbound>) {
 pub(crate) mod tests {
     use super::*;
     use crate::capability::test_cx;
-    use crate::capability::ui::{PatchOp, UiNode};
+    use crate::capability::ui::{PatchOp, SessionMode, SurfaceKind, UiEventKind, UiNode};
+    use serde_json::json;
     use std::time::Instant;
 
     /// A view that counts presses and records what it was told.
@@ -332,19 +376,19 @@ pub(crate) mod tests {
     impl UiView for Counter {
         fn tree(&mut self, _cx: &Context) -> UiNode {
             UiNode::button("counter")
-                .on("press")
+                .on(UiEventKind::Press)
                 .child(UiNode::text("value", self.count.to_string()))
         }
 
         fn event(&mut self, _cx: &Context, event: &UiEvent, origin: &UiOrigin) -> UiUpdate {
             self.seen.lock().unwrap().push(format!(
                 "{} {} {}",
-                event.name,
+                event.kind,
                 event.node_id,
                 origin.client_id().unwrap_or("-")
             ));
-            match event.name.as_str() {
-                "press" => {
+            match &event.kind {
+                UiEventKind::Press => {
                     self.count += 1;
                     UiUpdate::Patch(vec![PatchOp::set(
                         "counter.value",
@@ -352,11 +396,11 @@ pub(crate) mod tests {
                         self.count.to_string(),
                     )])
                 }
-                "reset" => {
+                UiEventKind::Other(name) if name == "reset" => {
                     self.count = 0;
                     UiUpdate::Rebuild
                 }
-                "boom" => panic!("boom"),
+                UiEventKind::Other(name) if name == "boom" => panic!("boom"),
                 _ => UiUpdate::None,
             }
         }
@@ -417,6 +461,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_widget_is_found_in_every_view_of_it() {
+        let hub = UiHub::default();
+        let view = |session: &str, widget: &str| {
+            let surface = UiSurface::new(
+                session.into(),
+                SurfaceKind::Widget,
+                SessionMode::Shared,
+                serde_json::from_value(json!({ "widgetId": widget })).unwrap(),
+                4,
+            );
+            let counter = Counter {
+                count: 0,
+                seen: Arc::default(),
+            };
+            UiSession::start(MdClient::new(), surface, Box::new(counter)).unwrap()
+        };
+        hub.insert(view("app", "w-1"));
+        hub.insert(view("keys", "w-1"));
+        hub.insert(view("other", "w-2"));
+        assert_eq!(hub.sessions_of_widget("w-1").len(), 2);
+        assert_eq!(hub.sessions_of_widget("w-3").len(), 0);
+    }
+
+    #[test]
     fn early_answers_are_bounded() {
         let hub = UiHub::default();
         for i in 0..(MAX_EARLY_ANSWERS + 5) {
@@ -429,13 +497,13 @@ pub(crate) mod tests {
     fn a_closed_session_ignores_events_and_closes_once() {
         let cx = test_cx();
         let seen = Arc::new(Mutex::new(vec![]));
-        let surface = UiSurface {
-            session_id: "s1".into(),
-            kind: "dialog".into(),
-            session_mode: "exclusive".into(),
-            attributes: Default::default(),
-            ui_model_version: 4,
-        };
+        let surface = UiSurface::new(
+            "s1".into(),
+            SurfaceKind::Dialog,
+            SessionMode::Exclusive,
+            Default::default(),
+            4,
+        );
         let view = Counter {
             count: 0,
             seen: seen.clone(),
@@ -444,7 +512,7 @@ pub(crate) mod tests {
         let origin = UiOrigin::new(MdClient::new(), "s1".into(), Some("c1".into()));
         let press = UiEvent {
             node_id: "counter".into(),
-            name: "press".into(),
+            kind: UiEventKind::Press,
             data: None,
             revision: Some(0),
         };
