@@ -17,8 +17,9 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::TilePresses;
 use super::WidgetType;
-use super::ops::{ConfigNode, InputProps, InputUpdate, Schema, SchemaType};
+use super::ops::{ConfigNode, FLOWS_KEY, InputProps, InputUpdate, Schema, SchemaType};
 use crate::capability::actions::ops::ChoiceOption;
 use crate::capability::actions::{ActionParams, OptionsRequest, OptionsResult, Param};
 use crate::capability::ui::{
@@ -26,7 +27,7 @@ use crate::capability::ui::{
 };
 
 /// The key the flows editor writes; Macro Deck runs a widget's flows only from there.
-const FLOWS: &str = "flows";
+const FLOWS: &str = FLOWS_KEY;
 
 type OptionsFn = dyn Fn(&Context, &OptionsRequest) -> OptionsResult + Send + Sync;
 
@@ -42,13 +43,13 @@ type OptionsFn = dyn Fn(&Context, &OptionsRequest) -> OptionsResult + Send + Syn
 ///     #[setting(default = "Hello")]
 ///     label: String,
 /// }
-/// let config = WidgetConfig::of::<TileSettings>().flows();
+/// let config = WidgetConfig::of::<TileSettings>().presses(TilePresses::flows());
 /// let tile = WidgetType::new("tile", "Tile").configured_by(&config);
 /// ```
 #[derive(Clone)]
 pub struct WidgetConfig {
     params: Arc<Vec<Param>>,
-    flows: bool,
+    presses: Option<TilePresses>,
     options: Option<Arc<OptionsFn>>,
 }
 
@@ -62,16 +63,26 @@ impl WidgetConfig {
     pub fn new(params: Vec<Param>) -> Self {
         Self {
             params: Arc::new(params),
-            flows: false,
+            presses: None,
             options: None,
         }
     }
 
-    /// Add Macro Deck's flow editor (the `flows` key), so the user binds actions to the
-    /// tile's presses and events; the type then supports flows.
-    pub fn flows(mut self) -> Self {
-        self.flows = true;
+    /// Who handles the tile's presses: its tree, the user's flows, or the tree until the
+    /// user binds a press flow ([`TilePresses`]). With flows the form shows Macro Deck's flow
+    /// editor (the `flows` key) and the type supports flows; with the tree the type declares
+    /// the mode's action as its default Short Press, so hardware decks send presses. Without
+    /// a mode the tile handles no presses.
+    pub fn presses(mut self, presses: TilePresses) -> Self {
+        self.presses = Some(presses);
         self
+    }
+
+    /// Whether the tile's tree takes the presses of a widget with this data (its saved data,
+    /// `surface.widget_data()`). Declare press events on the tile only when it does: a tree
+    /// that declares one takes every press, and the user's flows never run.
+    pub fn claims_presses(&self, data: &Map<String, Value>) -> bool {
+        self.presses.as_ref().is_some_and(|p| p.claims(data))
     }
 
     /// Fill the form's [`Param::dynamic_choice`] lists: called when one opens, when the user
@@ -97,7 +108,7 @@ impl WidgetConfig {
         for p in self.params.iter() {
             schema.properties.insert(p.name().to_string(), p.schema());
         }
-        if self.flows {
+        if self.has_flows() {
             schema
                 .properties
                 .insert(FLOWS.into(), Schema::of(SchemaType::Array));
@@ -116,7 +127,7 @@ impl WidgetConfig {
     }
 
     pub(crate) fn has_flows(&self) -> bool {
-        self.flows
+        self.presses.as_ref().is_some_and(TilePresses::uses_flows)
     }
 
     /// The view for one `config` session, editing the draft the surface carries.
@@ -131,19 +142,25 @@ impl WidgetConfig {
 
 impl WidgetType {
     /// Configure the type with `config`: its schema, its default data, the `config`
-    /// surface, and flows when the form has the flow editor. Serve the form from the
-    /// [`UiProvider`](crate::UiProvider) for
+    /// surface, and what its [`TilePresses`] needs (flows, a default Short Press action).
+    /// Serve the form from the [`UiProvider`](crate::UiProvider) for
     /// [`UiSurface::is_widget_config_of`](crate::UiSurface::is_widget_config_of).
     pub fn configured_by(self, config: &WidgetConfig) -> Self {
-        let t = self
+        let mut t = self
             .default_data(config.default_data())
             .data_schema(config.schema())
             .configurable();
         if config.has_flows() {
-            t.supports_flows()
-        } else {
-            t
+            t = t.supports_flows();
         }
+        if let Some(action) = config
+            .presses
+            .as_ref()
+            .and_then(TilePresses::default_action)
+        {
+            t = t.default_short_press(action);
+        }
+        t
     }
 }
 
@@ -259,7 +276,7 @@ impl UiView for ConfigView {
             UiNode::new(ConfigNode::WidgetProperties.as_str(), "properties").children(inputs);
         let mut root =
             UiNode::new(ConfigNode::WidgetConfiguration.as_str(), "root").child(properties);
-        if self.config.flows {
+        if self.config.has_flows() {
             root = root.child(
                 UiNode::new(ConfigNode::WidgetEditor.as_str(), "editor").child(self.flows_editor()),
             );
@@ -269,7 +286,7 @@ impl UiView for ConfigView {
 
     fn event(&mut self, cx: &Context, event: &UiEvent, _origin: &UiOrigin) -> UiUpdate {
         let key = event.node_id.as_str();
-        let known = key == FLOWS && self.config.flows || self.param(key).is_some();
+        let known = key == FLOWS && self.config.has_flows() || self.param(key).is_some();
         if !known {
             return UiUpdate::None;
         }
@@ -345,20 +362,22 @@ mod tests {
     }
 
     fn config() -> WidgetConfig {
-        WidgetConfig::new(params()).flows().options(|_cx, req| {
-            let category = req
-                .parameters
-                .get("category")
-                .and_then(Value::as_str)
-                .unwrap_or("-");
-            let filter = req.filter.clone().unwrap_or_default();
-            OptionsResult::new(
-                [format!("{category}-one"), format!("{category}-two")]
-                    .into_iter()
-                    .filter(|v| v.contains(&filter))
-                    .map(|v| (v.clone(), v.to_uppercase())),
-            )
-        })
+        WidgetConfig::new(params())
+            .presses(TilePresses::dynamic("act"))
+            .options(|_cx, req| {
+                let category = req
+                    .parameters
+                    .get("category")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                let filter = req.filter.clone().unwrap_or_default();
+                OptionsResult::new(
+                    [format!("{category}-one"), format!("{category}-two")]
+                        .into_iter()
+                        .filter(|v| v.contains(&filter))
+                        .map(|v| (v.clone(), v.to_uppercase())),
+                )
+            })
     }
 
     fn event(kind: UiEventKind, node: &str, data: Value) -> UiEvent {
@@ -376,6 +395,7 @@ mod tests {
         let wire = serde_json::to_value(&t).unwrap();
         assert_eq!(wire["hasConfiguration"], true);
         assert_eq!(wire["supportsFlows"], true);
+        assert_eq!(wire["defaultShortPressAction"]["actionId"], "act");
         let schema: Value = serde_json::from_str(wire["dataSchema"].as_str().unwrap()).unwrap();
         assert_eq!(
             schema["properties"]["size"],

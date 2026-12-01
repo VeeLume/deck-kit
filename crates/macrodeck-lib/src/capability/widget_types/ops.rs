@@ -11,6 +11,81 @@ use super::WidgetType;
 use crate::capability::actions::VisibleWhen;
 use crate::capability::actions::ops::ChoiceOption;
 
+// ---- a widget's stored flows ------------------------------------------------------------
+
+/// The data key Macro Deck keeps a widget's flows under, and the flow editor writes.
+pub(crate) const FLOWS_KEY: &str = "flows";
+
+/// One stored flow, as far as this crate reads it (`ActionFlow`: its trigger and blocks).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct StoredFlow {
+    trigger_type: Option<String>,
+    /// Blocks are read one by one: a block that is not an object counts as disabled.
+    children: Vec<Value>,
+}
+
+/// One block of a flow, as far as this crate reads it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct FlowBlock {
+    disabled: bool,
+}
+
+impl StoredFlow {
+    pub(crate) fn trigger(&self) -> FlowTrigger {
+        self.trigger_type
+            .as_deref()
+            .map(FlowTrigger::parse)
+            .unwrap_or(FlowTrigger::Other)
+    }
+
+    /// Whether at least one block would run (`IsEnabledBlock`).
+    pub(crate) fn has_enabled_block(&self) -> bool {
+        self.children
+            .iter()
+            .filter(|block| block.is_object())
+            .filter_map(|block| FlowBlock::deserialize(block).ok())
+            .any(|block| !block.disabled)
+    }
+}
+
+/// A flow's trigger (`WidgetTriggerTypes`), compared without case as Macro Deck does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlowTrigger {
+    ShortPress,
+    LongPress,
+    TouchStart,
+    TouchEnd,
+    DoublePress,
+    /// An event trigger, or one this crate does not know.
+    Other,
+}
+
+impl FlowTrigger {
+    fn parse(text: &str) -> Self {
+        [
+            ("onShortPress", Self::ShortPress),
+            ("onLongPress", Self::LongPress),
+            ("onTouchStart", Self::TouchStart),
+            ("onTouchEnd", Self::TouchEnd),
+            ("onDoublePress", Self::DoublePress),
+        ]
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(text))
+        .map_or(Self::Other, |(_, trigger)| trigger)
+    }
+
+    /// A trigger whose flow makes Macro Deck advertise presses and run them: not Double
+    /// Tap, which hardware decks never send to a provider's tile.
+    pub(crate) fn is_press(self) -> bool {
+        matches!(
+            self,
+            Self::ShortPress | Self::LongPress | Self::TouchStart | Self::TouchEnd
+        )
+    }
+}
+
 // ---- the configuration form (`widget-config`), on the wire --------------------------
 
 /// The configuration node types this crate builds (`UiConfigPrimitives`).

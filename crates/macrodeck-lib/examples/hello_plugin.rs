@@ -284,10 +284,11 @@ pub struct TileSettings {
     light: String,
 }
 
-/// The tile's configuration form, with Macro Deck's flow editor.
+/// The tile's configuration form. Presses are dynamic: the tile counts them until the
+/// user binds a press flow in the flow editor, then the flows run them.
 fn tile_config() -> WidgetConfig {
     WidgetConfig::of::<TileSettings>()
-        .flows()
+        .presses(TilePresses::dynamic(SayHello::ID))
         .options(|_cx, req| match req.parameter.as_str() {
             "light" => {
                 let room = req.parameters.get("room").and_then(Value::as_str);
@@ -310,13 +311,9 @@ fn tile_config() -> WidgetConfig {
 fn hello_tile_type() -> WidgetType {
     WidgetType::new(HELLO_TILE, "Hello tile")
         .description("A bulb and a label that count presses")
-        // Schema, defaults, the config surface and flows, from the form.
+        // Schema, defaults, the config surface, flows and the default Short Press (which
+        // makes hardware decks send presses while the tile counts them), from the form.
         .configured_by(&tile_config())
-        // Makes Macro Deck advertise presses for the tile, so hardware decks send them. The
-        // tile's tree claims every press (press-start / press-end), so this never runs; it
-        // would only for a press the tree does not answer.
-        .default_short_press(SayHello::ID)
-        .default_short_press_param("name", "tile")
 }
 
 /// What each placed tile shows, by widget id. A widget has a view per viewer (the app, a
@@ -360,6 +357,9 @@ struct HelloTile {
     /// The light the user picked in the form, shown under the label.
     light: Option<String>,
     art: Option<UiResource>,
+    /// Whether the tile takes the presses (no press flow bound yet) or leaves them to the
+    /// user's flows: a tree that declares a press event takes every press.
+    claims: bool,
     /// A preview's own state: it has no widget to share it with.
     local: TileState,
 }
@@ -380,7 +380,9 @@ impl HelloTile {
         };
         // The saved data, read through the same struct that declares the form; a reopened
         // session (after a save) brings the new data.
-        let settings: TileSettings = Settings::from(&surface.widget_data()).parse();
+        let data = surface.widget_data();
+        let settings: TileSettings = Settings::from(&data).parse();
+        let claims = tile_config().claims_presses(&data);
         let art = art.filter(|_| settings.picture);
         let light = KNOWN_LIGHTS
             .iter()
@@ -399,6 +401,7 @@ impl HelloTile {
             label: settings.label,
             light,
             art,
+            claims,
             local: TileState::default(),
         }
     }
@@ -424,9 +427,10 @@ impl UiView for HelloTile {
         let mut tile = UiNode::button("tile")
             .justify(Justify::Center)
             .align(Align::Center)
-            .gap(Length::basis(0.04))
-            .on(UiEventKind::PressStart)
-            .on(UiEventKind::PressEnd);
+            .gap(Length::basis(0.04));
+        if self.claims {
+            tile = tile.on_all([UiEventKind::PressStart, UiEventKind::PressEnd]);
+        }
         if let Some(art) = &self.art {
             tile = tile.child(UiNode::image("art", art).size(Length::basis(0.5)));
         }

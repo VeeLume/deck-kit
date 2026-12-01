@@ -65,7 +65,7 @@ pub use crate::capability::variables::{
     WriteResult, semantic_kind,
 };
 pub use crate::capability::widget_types::{
-    StoredWidget, WidgetConfig, WidgetType, WidgetTypeRegistration,
+    StoredWidget, TilePresses, WidgetConfig, WidgetType, WidgetTypeRegistration,
 };
 pub use crate::context::{Context, Extensions, MdContextExt};
 pub use crate::hooks::{AppHooks, HookEvent, HookFn};
@@ -105,7 +105,7 @@ pub mod prelude {
         VariableDefinition, VariableProvider, VariableReading, VariableType, VariableValue,
         WriteResult, semantic_kind,
     };
-    pub use crate::capability::widget_types::{WidgetConfig, WidgetType};
+    pub use crate::capability::widget_types::{TilePresses, WidgetConfig, WidgetType};
     pub use crate::context::{Context, Extensions, MdContextExt};
     pub use crate::hooks::{AppHooks, HookEvent};
     pub use crate::host_log::{init, init_with};

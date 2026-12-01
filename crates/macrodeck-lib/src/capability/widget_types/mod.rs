@@ -13,9 +13,11 @@ pub(crate) mod catalog;
 pub(crate) mod client;
 mod config;
 pub(crate) mod ops;
+mod presses;
 pub(crate) mod registry;
 
 pub use config::WidgetConfig;
+pub use presses::TilePresses;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

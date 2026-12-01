@@ -845,7 +845,7 @@ async fn main() -> anyhow::Result<()> {
     r.check(
         "the tile type declares a default Short Press action of the plugin's own, so hardware decks press it",
         tile["defaultShortPressAction"]
-            == json!({"actionId": "say-hello", "parameters": {"name": "tile"}}),
+            == json!({"actionId": "say-hello"}),
         tile,
     );
     {
@@ -996,6 +996,77 @@ async fn main() -> anyhow::Result<()> {
             "provider",
             "session.close",
             json!({"sessionId":"w-1"}),
+        ),
+    )
+    .await?;
+    let _ = recv(&mut sock, t).await;
+
+    // A tile whose user bound a press flow leaves presses to the flows (dynamic presses).
+    let open = invoke(
+        "ui",
+        "provider",
+        "session.open",
+        json!({"sessionId":"w-2","surfaceKind":"widget","sessionMode":"shared",
+               "surfaceAttributes":{"widgetId":"widget-8","widgetType":format!("{PLUGIN_ID}::hello-tile"),
+                                    "data":{"label":"Flows","flows":[
+                                        {"triggerType":"onShortPress","children":[{"type":"block"}]}]}},
+               "uiModelVersion":4}),
+    );
+    send(&mut sock, open.clone()).await?;
+    // Its picture is already registered: the host answers with the resource at once.
+    let mut opened = Value::Null;
+    let deadline = Instant::now() + t;
+    while opened.is_null() {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let Some(m) = recv(&mut sock, left).await else {
+            break;
+        };
+        if m["correlationId"] == open["id"] {
+            opened = m;
+        } else if m["type"] == "host.invoke" && m["payload"]["operation"] == "register-resource" {
+            let data = json!({"resource":{"resourceId":"res-1","contentHash":m["payload"]["arguments"]["contentHash"],
+                                          "mediaType":"image/png","byteLength":600}});
+            send(&mut sock, json!({"type":"host.result","id":id(),"correlationId":m["id"],"payload":{"data":data}})).await?;
+        }
+    }
+    send(
+        &mut sock,
+        invoke(
+            "ui",
+            "provider",
+            "session.snapshot",
+            json!({"sessionId":"w-2"}),
+        ),
+    )
+    .await?;
+    let got = collect(&mut sock, Duration::from_millis(500)).await;
+    let tree_call = got
+        .iter()
+        .find(|m| m["type"] == "host.invoke" && m["payload"]["operation"] == "snapshot")
+        .cloned()
+        .unwrap_or_default();
+    let root = &tree_call["payload"]["arguments"]["tree"]["root"];
+    r.check(
+        "a tile with a press flow bound declares no press events, so its flows run",
+        opened["payload"]["data"]["accepted"] == true
+            && root["type"] == "ui.button"
+            && root["properties"].get("events").is_none(),
+        root,
+    );
+    send(
+        &mut sock,
+        json!({"type":"host.result","id":id(),"correlationId":tree_call["id"],"payload":{"data":{}}}),
+    )
+    .await?;
+    send(
+        &mut sock,
+        invoke(
+            "ui",
+            "provider",
+            "session.close",
+            json!({"sessionId":"w-2"}),
         ),
     )
     .await?;
