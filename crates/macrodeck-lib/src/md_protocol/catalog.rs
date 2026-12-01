@@ -59,6 +59,7 @@ pub(crate) mod host_ops {
     pub(crate) const UI_REMOVE_RESOURCE: HostOp = op("ui", "remove-resource");
     pub(crate) const WIDGET_TYPES_REGISTER: HostOp = op("widget-types", "register");
     pub(crate) const WIDGET_TYPES_UNREGISTER: HostOp = op("widget-types", "unregister");
+    pub(crate) const WIDGETS_GET_DATA: HostOp = op("widgets", "get-data");
     pub(crate) const CONFIG_ENTRIES: HostOp = op(super::host_apis::CONFIG, "entries");
     pub(crate) const CONFIG_GET_STRING: HostOp = op(super::host_apis::CONFIG, "get-string");
     pub(crate) const CONFIG_GET_SECRET: HostOp = op(super::host_apis::CONFIG, "get-secret");
@@ -95,6 +96,7 @@ pub(crate) mod host_ops {
         UI_REMOVE_RESOURCE,
         WIDGET_TYPES_REGISTER,
         WIDGET_TYPES_UNREGISTER,
+        WIDGETS_GET_DATA,
         CONFIG_ENTRIES,
         CONFIG_GET_STRING,
         CONFIG_GET_SECRET,

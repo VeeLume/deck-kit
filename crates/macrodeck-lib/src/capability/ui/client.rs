@@ -6,6 +6,7 @@ use deck_core::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::tree::{WirePatch, WireTree};
 use super::{Modal, ModalOutcome, UiResource};
 use crate::capability::actions::CancelToken;
 use crate::md_protocol::wire::{self, ProtocolError, codes};
@@ -106,13 +107,21 @@ impl MdClient {
         }
     }
 
-    pub(crate) fn ui_snapshot(&self, session_id: &str, tree: Value) -> Result<(), ProtocolError> {
+    pub(crate) fn ui_snapshot(
+        &self,
+        session_id: &str,
+        tree: &WireTree,
+    ) -> Result<(), ProtocolError> {
         let args = SnapshotArguments { session_id, tree };
         self.invoke_op(host_ops::UI_SNAPSHOT, Some(args))
             .map(|_| ())
     }
 
-    pub(crate) fn ui_patch(&self, session_id: &str, patch: Value) -> Result<(), ProtocolError> {
+    pub(crate) fn ui_patch(
+        &self,
+        session_id: &str,
+        patch: &WirePatch,
+    ) -> Result<(), ProtocolError> {
         let args = PatchArguments { session_id, patch };
         self.invoke_op(host_ops::UI_PATCH, Some(args)).map(|_| ())
     }
@@ -237,7 +246,7 @@ pub(crate) struct RemoveResourceArguments<'a> {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SnapshotArguments<'a> {
     pub session_id: &'a str,
-    pub tree: Value,
+    pub tree: &'a WireTree,
 }
 
 /// `UiPatchArguments`.
@@ -245,7 +254,7 @@ pub(crate) struct SnapshotArguments<'a> {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PatchArguments<'a> {
     pub session_id: &'a str,
-    pub patch: Value,
+    pub patch: &'a WirePatch,
 }
 
 /// `UiFaultArguments`.

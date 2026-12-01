@@ -804,11 +804,12 @@ async fn main() -> anyhow::Result<()> {
         recv(&mut sock, t).await.unwrap_or_default()
     };
     r.check(
-        "ui/describe offers dialogs, widgets and previews at UI model version 4",
+        "ui/describe offers dialogs, widgets, previews and configuration at UI model version 4",
         res["payload"]["data"]
             == json!({"surfaces":[{"kind":"dialog","sessionMode":"exclusive"},
                                   {"kind":"widget","sessionMode":"shared"},
-                                  {"kind":"preview","sessionMode":"shared"}],"uiModelVersion":4}),
+                                  {"kind":"preview","sessionMode":"shared"},
+                                  {"kind":"config","sessionMode":"exclusive"}],"uiModelVersion":4}),
         &res,
     );
 
@@ -824,11 +825,22 @@ async fn main() -> anyhow::Result<()> {
     let tile = &res["payload"]["data"]["widgetTypes"][0];
     r.check(
         "widget-type-provider/describe answers the plugin's name and its type",
-        res["payload"]["data"]["providerName"] == "Hello Rust"
-            && tile["id"] == "hello-tile"
-            && tile["defaultData"] == "{\"label\":\"Hello\"}"
-            && tile["hasConfiguration"] == false,
+        res["payload"]["data"]["providerName"] == "Hello Rust" && tile["id"] == "hello-tile",
         &res,
+    );
+    let schema: Value =
+        serde_json::from_str(tile["dataSchema"].as_str().unwrap_or("null")).unwrap_or_default();
+    let defaults: Value =
+        serde_json::from_str(tile["defaultData"].as_str().unwrap_or("null")).unwrap_or_default();
+    r.check(
+        "the type's schema and defaults come from its settings struct, with configuration and flows",
+        tile["hasConfiguration"] == true
+            && tile["supportsFlows"] == true
+            && schema["properties"]["picture"]["type"] == "boolean"
+            && schema["properties"]["light"]["type"] == "string"
+            && schema["properties"]["flows"]["type"] == "array"
+            && defaults == json!({"label": "Hello", "picture": true, "room": "kitchen"}),
+        tile,
     );
     r.check(
         "the tile type declares a default Short Press action of the plugin's own, so hardware decks press it",
@@ -984,6 +996,107 @@ async fn main() -> anyhow::Result<()> {
             "provider",
             "session.close",
             json!({"sessionId":"w-1"}),
+        ),
+    )
+    .await?;
+    let _ = recv(&mut sock, t).await;
+
+    // --- the widget's configuration form (widget-config)
+    let open = invoke(
+        "ui",
+        "provider",
+        "session.open",
+        json!({"sessionId":"cfg-1","surfaceKind":"config","sessionMode":"exclusive",
+               "surfaceAttributes":{"entryPoint":"widget-config","widgetId":"widget-7",
+                                    "widgetType":format!("{PLUGIN_ID}::hello-tile"),
+                                    "widgetData":{"label":"Hi","room":"kitchen"},
+                                    "widgetWidth":1,"widgetHeight":1},
+               "uiModelVersion":4}),
+    );
+    send(&mut sock, open.clone()).await?;
+    let res = recv(&mut sock, t).await.unwrap_or_default();
+    r.check(
+        "the tile type's configuration surface opens",
+        res["correlationId"] == open["id"] && res["payload"]["data"]["accepted"] == true,
+        &res,
+    );
+    send(
+        &mut sock,
+        invoke(
+            "ui",
+            "provider",
+            "session.snapshot",
+            json!({"sessionId":"cfg-1"}),
+        ),
+    )
+    .await?;
+    let got = collect(&mut sock, Duration::from_millis(500)).await;
+    let tree_call = got
+        .iter()
+        .find(|m| m["type"] == "host.invoke" && m["payload"]["operation"] == "snapshot")
+        .cloned()
+        .unwrap_or_default();
+    let root = &tree_call["payload"]["arguments"]["tree"]["root"];
+    let inputs = &root["children"][0]["children"];
+    let input = |key: &str| {
+        inputs
+            .as_array()
+            .and_then(|a| a.iter().find(|n| n["id"] == key))
+            .cloned()
+            .unwrap_or_default()
+    };
+    r.check(
+        "the form is a widget configuration: inputs named by data key, showing the draft, and the flow editor",
+        root["type"] == "widget-configuration"
+            && root["children"][0]["type"] == "widget-properties"
+            && input("label")["properties"]["value"] == "Hi"
+            && input("label")["properties"]["events"] == json!(["change"])
+            && input("picture")["type"] == "boolean"
+            && input("room")["type"] == "choice"
+            && input("light")["type"] == "dynamic-choice"
+            && input("light")["properties"]["options"] == json!([{"value":"kitchen","label":"Kitchen"}])
+            && root["children"][1]["children"][0]["type"] == "actions-list-editor"
+            && root["children"][1]["children"][0]["id"] == "flows",
+        root,
+    );
+    send(
+        &mut sock,
+        json!({"type":"host.result","id":id(),"correlationId":tree_call["id"],"payload":{"data":{}}}),
+    )
+    .await?;
+    let change = invoke(
+        "ui",
+        "provider",
+        "session.event",
+        json!({"sessionId":"cfg-1","nodeId":"room","name":"change","data":"office","clientId":"client-1"}),
+    );
+    send(&mut sock, change).await?;
+    let got = collect(&mut sock, Duration::from_millis(500)).await;
+    let patch = got
+        .iter()
+        .find(|m| m["type"] == "host.invoke" && m["payload"]["operation"] == "patch")
+        .cloned()
+        .unwrap_or_default();
+    let ops = &patch["payload"]["arguments"]["patch"]["operations"];
+    r.check(
+        "a change is echoed into the input's value and the list that depends on it is redone",
+        ops[0] == json!({"op":"set-properties","nodeId":"room","properties":{"value":"office"}})
+            && ops[1]["nodeId"] == "light"
+            && ops[1]["properties"]["options"] == json!([{"value":"desk","label":"Desk lamp"}]),
+        format!("{got:?}"),
+    );
+    send(
+        &mut sock,
+        json!({"type":"host.result","id":id(),"correlationId":patch["id"],"payload":{"data":{}}}),
+    )
+    .await?;
+    send(
+        &mut sock,
+        invoke(
+            "ui",
+            "provider",
+            "session.close",
+            json!({"sessionId":"cfg-1"}),
         ),
     )
     .await?;

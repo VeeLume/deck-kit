@@ -39,15 +39,15 @@ impl UiRegistry {
         let Some(version) = ui_ops::negotiate(args.ui_model_version) else {
             return SessionOpenResult::rejected("No overlapping UI model version.");
         };
-        let surface = UiSurface {
-            session_id: args.session_id,
-            kind: args.surface_kind,
-            session_mode: args.session_mode,
-            attributes: args.surface_attributes,
-            ui_model_version: version,
-        };
+        let surface = UiSurface::new(
+            args.session_id,
+            args.surface_kind,
+            args.session_mode,
+            args.surface_attributes,
+            version,
+        );
         let Some(view) = self.provider.open(cx, &surface) else {
-            let what = surface.view_id().unwrap_or(&surface.kind);
+            let what = surface.view_id().unwrap_or(surface.kind.as_str());
             return SessionOpenResult::rejected(format!("This plugin does not serve '{what}'."));
         };
         let Some(session) = UiSession::start(self.client.clone(), surface, view) else {
@@ -122,7 +122,7 @@ impl Capability for UiRegistry {
                     );
                     let event = UiEvent {
                         node_id: arguments.node_id,
-                        name: arguments.name,
+                        kind: arguments.kind,
                         data: arguments.data,
                         revision: arguments.revision,
                     };
@@ -181,10 +181,7 @@ mod tests {
 
     impl UiProvider for Provider {
         fn surfaces(&self) -> Vec<UiSurfaceKind> {
-            vec![
-                UiSurfaceKind::dialog(),
-                UiSurfaceKind::new("widget", "shared"),
-            ]
+            vec![UiSurfaceKind::dialog(), UiSurfaceKind::widget()]
         }
 
         fn open(&self, _cx: &Context, surface: &UiSurface) -> Option<Box<dyn UiView>> {

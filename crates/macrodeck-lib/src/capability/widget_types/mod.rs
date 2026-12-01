@@ -11,8 +11,11 @@
 
 pub(crate) mod catalog;
 pub(crate) mod client;
+mod config;
 pub(crate) mod ops;
 pub(crate) mod registry;
+
+pub use config::WidgetConfig;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -129,6 +132,19 @@ impl WidgetType {
     pub fn id(&self) -> &str {
         &self.id
     }
+}
+
+/// A widget's saved configuration (`widgets/get-data`), from
+/// [`MdClient::widget_data`](crate::MdClient::widget_data).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredWidget {
+    pub widget_id: String,
+    /// The qualified widget type id.
+    pub widget_type_id: String,
+    /// The data as saved: never a draft.
+    #[serde(default)]
+    pub data: serde_json::Map<String, Value>,
 }
 
 /// What the host answered a registration with.

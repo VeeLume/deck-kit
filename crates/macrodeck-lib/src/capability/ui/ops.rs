@@ -4,9 +4,10 @@
 //! payloads open). What goes the other way (trees, patches, faults, the origin's calls,
 //! opening a modal) is in `client.rs`.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
+use super::vocab::{ConfigEntryPoint, SessionMode, SurfaceKind, UiEventKind};
 use crate::md_protocol::wire::or_default;
 
 pub(crate) const KIND: &str = "ui";
@@ -47,8 +48,8 @@ pub(crate) enum UiOp {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionOpenArgs {
     pub session_id: String,
-    pub surface_kind: String,
-    pub session_mode: String,
+    pub surface_kind: SurfaceKind,
+    pub session_mode: SessionMode,
     #[serde(default, deserialize_with = "or_default")]
     pub surface_attributes: Map<String, Value>,
     pub ui_model_version: i32,
@@ -67,7 +68,8 @@ pub(crate) struct SessionArgs {
 pub(crate) struct SessionEventArgs {
     pub session_id: String,
     pub node_id: String,
-    pub name: String,
+    #[serde(rename = "name")]
+    pub kind: UiEventKind,
     /// Kept as sent: an explicit `null` is not the same as no data.
     #[serde(default)]
     pub data: Option<Value>,
@@ -108,8 +110,71 @@ pub(crate) struct DescribeResult {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SurfaceDescriptor {
-    pub kind: String,
-    pub session_mode: String,
+    pub kind: SurfaceKind,
+    pub session_mode: SessionMode,
+}
+
+/// The surface attributes this crate reads (`UiDialogSurfaceAttributes`,
+/// `UiWidgetSurfaceAttributes`, `UiConfigSurfaceAttributes`). Each is read on its own: one
+/// of the wrong shape reads as absent rather than losing the others.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct SurfaceAttributes {
+    #[serde(deserialize_with = "lenient")]
+    pub view_id: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    pub modal_id: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    pub entry_point: Option<ConfigEntryPoint>,
+    #[serde(deserialize_with = "lenient")]
+    pub widget_id: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    pub widget_type: Option<String>,
+    /// A configuration surface's draft.
+    #[serde(deserialize_with = "lenient_object")]
+    pub widget_data: Option<Map<String, Value>>,
+    /// A dialog's data, or a widget's stored data.
+    #[serde(deserialize_with = "lenient_object")]
+    pub data: Option<Map<String, Value>>,
+    #[serde(deserialize_with = "lenient")]
+    pub sample: Option<bool>,
+    #[serde(deserialize_with = "lenient")]
+    pub culture: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    pub hour_cycle: Option<String>,
+}
+
+impl SurfaceAttributes {
+    pub(crate) fn read(attributes: &Map<String, Value>) -> Self {
+        Self::deserialize(Value::Object(attributes.clone())).unwrap_or_default()
+    }
+
+    /// The widget's data: the configuration draft, else the stored data.
+    pub(crate) fn widget_data(&self) -> Option<&Map<String, Value>> {
+        self.widget_data.as_ref().or(self.data.as_ref())
+    }
+}
+
+/// An attribute of the wrong shape reads as absent.
+fn lenient<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+/// A JSON object, or JSON text holding one (a client may send a draft as text).
+fn lenient_object<'de, D>(d: D) -> Result<Option<Map<String, Value>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(match Value::deserialize(d)? {
+        Value::Object(map) => Some(map),
+        Value::String(text) => serde_json::from_str(&text).ok(),
+        _ => None,
+    })
 }
 
 /// `UiSessionOpenResult`.
@@ -206,6 +271,28 @@ mod tests {
             op("notification.result", json!({})),
             UiOp::Unsupported
         ));
+    }
+
+    #[test]
+    fn attributes_are_read_field_by_field() {
+        let attrs: Map<String, Value> = serde_json::from_value(json!({
+            "entryPoint": "widget-config", "widgetType": "p::tile", "widgetId": 7,
+            "widgetData": r#"{"label":"Hi"}"#, "sample": true
+        }))
+        .unwrap();
+        let a = SurfaceAttributes::read(&attrs);
+        assert_eq!(a.entry_point, Some(ConfigEntryPoint::WidgetConfig));
+        assert_eq!(a.widget_type.as_deref(), Some("p::tile"));
+        assert_eq!(
+            a.widget_id, None,
+            "a number is not an id; the rest still reads"
+        );
+        assert_eq!(
+            a.widget_data().unwrap()["label"],
+            "Hi",
+            "JSON text is read too"
+        );
+        assert_eq!(a.sample, Some(true));
     }
 
     #[test]

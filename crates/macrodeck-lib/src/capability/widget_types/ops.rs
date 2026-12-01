@@ -4,8 +4,143 @@
 //! Mirrors the protocol's `WidgetTypeProviderDtos` and `WidgetTypesInvokeArguments` (C#).
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
 
 use super::WidgetType;
+use crate::capability::actions::VisibleWhen;
+use crate::capability::actions::ops::ChoiceOption;
+
+// ---- the configuration form (`widget-config`), on the wire --------------------------
+
+/// The configuration node types this crate builds (`UiConfigPrimitives`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ConfigNode {
+    WidgetConfiguration,
+    WidgetProperties,
+    WidgetEditor,
+    String,
+    Number,
+    Boolean,
+    Password,
+    Secret,
+    Url,
+    Choice,
+    DynamicChoice,
+    Color,
+    File,
+    Folder,
+    ActionsListEditor,
+}
+
+impl ConfigNode {
+    /// The node type as a tree carries it.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::WidgetConfiguration => "widget-configuration",
+            Self::WidgetProperties => "widget-properties",
+            Self::WidgetEditor => "widget-editor",
+            Self::String => "string",
+            Self::Number => "number",
+            Self::Boolean => "boolean",
+            Self::Password => "password",
+            Self::Secret => "secret",
+            Self::Url => "url",
+            Self::Choice => "choice",
+            Self::DynamicChoice => "dynamic-choice",
+            Self::Color => "color",
+            Self::File => "file",
+            Self::Folder => "folder",
+            Self::ActionsListEditor => "actions-list-editor",
+        }
+    }
+}
+
+/// An input's properties (`UiConfigProperties`); absent ones are left out. `value` is the
+/// value the input shows: the editor rebuilds its draft from it.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InputProps {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<Value>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub required: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub multiline: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub show_slider: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub searchable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visible_when: Option<VisibleWhen>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<ChoiceOption>>,
+    /// The flow editor offers to run a flow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_run: Option<bool>,
+}
+
+/// What a change to an input sets (`set-properties`); `None` fields stay as they are.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InputUpdate {
+    /// `Some(Value::Null)` clears the input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<ChoiceOption>>,
+}
+
+/// A widget type's `DataSchema` (JSON Schema), only the parts this crate writes.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct Schema {
+    #[serde(rename = "type")]
+    pub ty: SchemaType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maximum: Option<f64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, Schema>,
+}
+
+impl Schema {
+    pub(crate) fn of(ty: SchemaType) -> Self {
+        Self {
+            ty,
+            minimum: None,
+            maximum: None,
+            properties: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SchemaType {
+    Object,
+    String,
+    Number,
+    Boolean,
+    Array,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
 
 pub(crate) const KIND: &str = "widget-type-provider";
 pub(crate) const VERSION: i32 = 1;
@@ -44,6 +179,13 @@ pub(crate) struct WidgetTypesResult {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RegisterArguments<'a> {
     pub widget_type: &'a WidgetType,
+}
+
+/// `WidgetsGetDataArguments` (the `widgets` host API).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GetDataArguments<'a> {
+    pub widget_id: &'a str,
 }
 
 /// `WidgetTypesUnregisterArguments`.

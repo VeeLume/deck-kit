@@ -200,14 +200,20 @@ impl UiProvider for HelloUi {
     fn surfaces(&self) -> Vec<UiSurfaceKind> {
         vec![
             UiSurfaceKind::dialog(),
-            UiSurfaceKind::new(surface_kinds::WIDGET, "shared"),
-            UiSurfaceKind::new(surface_kinds::PREVIEW, "shared"),
+            UiSurfaceKind::widget(),
+            UiSurfaceKind::preview(),
+            UiSurfaceKind::config(),
         ]
     }
 
     fn open(&self, cx: &Context, surface: &UiSurface) -> Option<Box<dyn UiView>> {
-        if surface.is_widget_of(&cx.md().widget_type_id(HELLO_TILE)) {
+        let tile = cx.md().widget_type_id(HELLO_TILE);
+        if surface.is_widget_of(&tile) {
             return Some(Box::new(HelloTile::new(cx, surface)));
+        }
+        // Editing a tile: the form the settings struct declares, ready-made.
+        if surface.is_widget_config_of(&tile) {
+            return Some(tile_config().view(surface));
         }
         // Decline anything else this plugin does not have rather than guess.
         (surface.is_dialog() && surface.view_id() == Some(LIGHT_PICKER))
@@ -260,11 +266,52 @@ const HELLO_TILE: &str = "hello-tile";
 /// The tile's picture, registered as a UI resource under one name for every tile.
 const TILE_PNG: &[u8] = include_bytes!("bundle/tile.png");
 
+/// One struct for a tile's data: its keys and defaults (`ActionSettings`, to read it), the
+/// configuration form and the data schema (`ActionParams`, through `WidgetConfig`).
+#[derive(ActionSettings, ActionParams)]
+pub struct TileSettings {
+    #[param(label = "Label", description = "Shown under the picture")]
+    #[setting(default = "Hello")]
+    label: String,
+    #[param(label = "Show the picture", toggle)]
+    #[setting(default = true)]
+    picture: bool,
+    #[param(label = "Room", choices("kitchen" = "Kitchen", "office" = "Office"))]
+    #[setting(default = "kitchen")]
+    room: String,
+    /// Its list depends on the room: the form asks again when the room changes.
+    #[param(label = "Light", dynamic, searchable)]
+    light: String,
+}
+
+/// The tile's configuration form, with Macro Deck's flow editor.
+fn tile_config() -> WidgetConfig {
+    WidgetConfig::of::<TileSettings>()
+        .flows()
+        .options(|_cx, req| match req.parameter.as_str() {
+            "light" => {
+                let room = req.parameters.get("room").and_then(Value::as_str);
+                let lights: &[(&str, &str)] = match room {
+                    Some("office") => &[("desk", "Desk lamp")],
+                    _ => &[("kitchen", "Kitchen")],
+                };
+                let filter = req.filter.as_deref().unwrap_or_default().to_lowercase();
+                OptionsResult::new(
+                    lights
+                        .iter()
+                        .filter(|(_, label)| label.to_lowercase().contains(&filter))
+                        .map(|(id, label)| (id.to_string(), label.to_string())),
+                )
+            }
+            _ => OptionsResult::default(),
+        })
+}
+
 fn hello_tile_type() -> WidgetType {
     WidgetType::new(HELLO_TILE, "Hello tile")
         .description("A bulb and a label that count presses")
-        .default_data(json!({ "label": "Hello" }))
-        .data_schema(json!({ "type": "object", "properties": { "label": { "type": "string" } } }))
+        // Schema, defaults, the config surface and flows, from the form.
+        .configured_by(&tile_config())
         // Makes Macro Deck advertise presses for the tile, so hardware decks send them. The
         // tile's tree claims every press (press-start / press-end), so this never runs; it
         // would only for a press the tree does not answer.
@@ -310,6 +357,8 @@ struct HelloTile {
     /// The placed widget; `None` for an editor preview or a picker card.
     widget: Option<String>,
     label: String,
+    /// The light the user picked in the form, shown under the label.
+    light: Option<String>,
     art: Option<UiResource>,
     /// A preview's own state: it has no widget to share it with.
     local: TileState,
@@ -329,21 +378,26 @@ impl HelloTile {
                 None
             }
         };
-        let label = surface
-            .data_value("label")
-            .and_then(Value::as_str)
-            .unwrap_or("Hello")
-            .to_string();
+        // The saved data, read through the same struct that declares the form; a reopened
+        // session (after a save) brings the new data.
+        let settings: TileSettings = Settings::from(&surface.widget_data()).parse();
+        let art = art.filter(|_| settings.picture);
+        let light = KNOWN_LIGHTS
+            .iter()
+            .find(|(id, _)| *id == settings.light)
+            .map(|(_, name)| name.to_string());
         let widget = surface.widget_id().map(str::to_string);
         tracing::info!(
             widget = widget.as_deref().unwrap_or("-"),
             session = %surface.session_id,
             kind = %surface.kind,
+            room = %settings.room,
             "tile session opened"
         );
         Self {
             widget,
-            label,
+            label: settings.label,
+            light,
             art,
             local: TileState::default(),
         }
@@ -368,27 +422,35 @@ impl HelloTile {
 impl UiView for HelloTile {
     fn tree(&mut self, cx: &Context) -> UiNode {
         let mut tile = UiNode::button("tile")
-            .prop("justify", "center")
-            .prop("align", "center")
+            .justify(Justify::Center)
+            .align(Align::Center)
             .gap(Length::basis(0.04))
-            .on("press-start")
-            .on("press-end");
+            .on(UiEventKind::PressStart)
+            .on(UiEventKind::PressEnd);
         if let Some(art) = &self.art {
             tile = tile.child(UiNode::image("art", art).size(Length::basis(0.5)));
         }
-        tile.child(UiNode::text("label", self.caption(cx)).size(Length::basis(0.16)))
+        tile = tile.child(UiNode::text("label", self.caption(cx)).size(Length::basis(0.16)));
+        if let Some(light) = &self.light {
+            tile = tile.child(
+                UiNode::text("light", light.as_str())
+                    .size(Length::basis(0.11))
+                    .role(TextRole::Secondary),
+            );
+        }
+        tile
     }
 
     fn event(&mut self, cx: &Context, event: &UiEvent, origin: &UiOrigin) -> UiUpdate {
         tracing::info!(
             widget = self.widget.as_deref().unwrap_or("-"),
-            event = %event.name,
+            event = %event.kind,
             client = origin.client_id().unwrap_or("-"),
             "tile event"
         );
-        let change = |s: &mut TileState| match event.name.as_str() {
-            "press-start" => s.held = true,
-            "press-end" => {
+        let change = |s: &mut TileState| match event.kind {
+            UiEventKind::PressStart => s.held = true,
+            UiEventKind::PressEnd => {
                 s.held = false;
                 s.presses += 1;
             }

@@ -18,7 +18,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::capability::actions::ops::{ActionDescriptor, ChoiceOption, ExecuteResult};
-use crate::capability::ui::{Modal, ModalOutcome};
+use crate::capability::ui::{Modal, ModalOutcome, UiEventKind};
+use crate::capability::widget_types::ops::{ConfigNode, InputProps, Schema, SchemaType};
 use crate::md_protocol::wire::{ProtocolError, to_data};
 use crate::md_protocol::{MdClient, host_ops};
 
@@ -362,7 +363,7 @@ enum ParamKind {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct VisibleWhen {
+pub(crate) struct VisibleWhen {
     parameter_name: String,
     values: Vec<String>,
 }
@@ -492,6 +493,77 @@ impl Param {
             values: values.iter().map(|v| v.to_string()).collect(),
         });
         self
+    }
+}
+
+/// The same parameter as a configuration input and a data schema property (a widget's
+/// configuration form, [`WidgetConfig`](crate::WidgetConfig)).
+impl Param {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn default(&self) -> Option<&Value> {
+        self.default_value.as_ref()
+    }
+
+    /// The node type of the matching configuration input.
+    pub(crate) fn config_node(&self) -> ConfigNode {
+        match self.ty {
+            ParamKind::String => ConfigNode::String,
+            ParamKind::Number => ConfigNode::Number,
+            ParamKind::Boolean => ConfigNode::Boolean,
+            ParamKind::Password => ConfigNode::Password,
+            ParamKind::Secret => ConfigNode::Secret,
+            ParamKind::Url => ConfigNode::Url,
+            ParamKind::Choice => ConfigNode::Choice,
+            ParamKind::DynamicChoice => ConfigNode::DynamicChoice,
+            ParamKind::Color => ConfigNode::Color,
+            ParamKind::File => ConfigNode::File,
+            ParamKind::Folder => ConfigNode::Folder,
+        }
+    }
+
+    /// What the input raises: every input `change`, a dynamic list also `open` and `filter`.
+    pub(crate) fn input_events(&self) -> Vec<UiEventKind> {
+        let mut events = vec![UiEventKind::Change];
+        if self.dynamic_options {
+            events.extend([UiEventKind::Open, UiEventKind::Filter]);
+        }
+        events
+    }
+
+    /// The input's properties, without its value. Static options travel with the parameter.
+    pub(crate) fn input_props(&self) -> InputProps {
+        InputProps {
+            label: Some(self.label.clone()),
+            description: self.description.clone(),
+            placeholder: self.placeholder.clone(),
+            default_value: self.default_value.clone(),
+            required: self.required,
+            multiline: self.multiline,
+            min: self.min,
+            max: self.max,
+            show_slider: self.show_slider,
+            searchable: self.searchable,
+            visible_when: self.visible_when.clone(),
+            options: self.options.clone(),
+            ..InputProps::default()
+        }
+    }
+
+    /// The schema of the value this parameter stores. Permissive on purpose: Macro Deck
+    /// checks every save against it, so a draft the form allows must pass.
+    pub(crate) fn schema(&self) -> Schema {
+        match self.ty {
+            ParamKind::Number => Schema {
+                minimum: self.min,
+                maximum: self.max,
+                ..Schema::of(SchemaType::Number)
+            },
+            ParamKind::Boolean => Schema::of(SchemaType::Boolean),
+            _ => Schema::of(SchemaType::String),
+        }
     }
 }
 

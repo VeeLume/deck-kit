@@ -10,7 +10,9 @@
 //! (`picker.devices.dev-7`), composed when the tree is sent. Patches name nodes by that id.
 
 use serde::Serialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
+
+use super::vocab::UiEventKind;
 use std::collections::HashSet;
 
 /// One element of a view. Build it with the constructors and chain the setters:
@@ -27,8 +29,13 @@ pub struct UiNode {
     node_type: String,
     required_component_version: Option<u32>,
     properties: Map<String, Value>,
+    /// The events the node raises, in the order declared (`properties.events` on the wire).
+    events: Vec<UiEventKind>,
     children: Vec<UiNode>,
     fallback: Option<Box<UiNode>>,
+    /// A configuration input: its id is its bare key, the data key it writes, wherever it
+    /// sits (only object and array inputs open a scope, which this crate does not build).
+    input: bool,
 }
 
 impl UiNode {
@@ -39,8 +46,19 @@ impl UiNode {
             node_type: node_type.into(),
             required_component_version: None,
             properties: Map::new(),
+            events: Vec::new(),
             children: Vec::new(),
             fallback: None,
+            input: false,
+        }
+    }
+
+    /// A configuration input (`"string"`, `"number"`, `"dynamic-choice"`, …) whose id is
+    /// `key` itself: the data key it edits, which patches and events name.
+    pub fn input(node_type: impl Into<String>, key: impl Into<String>) -> Self {
+        Self {
+            input: true,
+            ..Self::new(node_type, key)
         }
     }
 
@@ -105,17 +123,26 @@ impl UiNode {
         self
     }
 
-    /// React to a component event (`press`, `change`, …): the host sends it to the view's
+    /// React to a component event: the host sends it to the view's
     /// [`event`](super::UiView::event).
-    pub fn on(mut self, event: &str) -> Self {
-        let events = self
-            .properties
-            .entry("events")
-            .or_insert_with(|| Value::Array(vec![]));
-        if let Value::Array(list) = events
-            && !list.iter().any(|e| e == event)
-        {
-            list.push(Value::String(event.to_string()));
+    pub fn on(mut self, event: UiEventKind) -> Self {
+        if !self.events.contains(&event) {
+            self.events.push(event);
+        }
+        self
+    }
+
+    /// [`on`](Self::on) for several events.
+    pub fn on_all(self, events: impl IntoIterator<Item = UiEventKind>) -> Self {
+        events.into_iter().fold(self, Self::on)
+    }
+
+    /// Set every property a typed struct carries (its serialized fields, camelCase on the
+    /// wire), for a component this crate has no setters for. A field the struct leaves out
+    /// (`skip_serializing_if`) is left as it was. Events are declared with [`on`](Self::on).
+    pub fn props(mut self, properties: &impl Serialize) -> Self {
+        if let Ok(Value::Object(map)) = serde_json::to_value(properties) {
+            self.properties.extend(map);
         }
         self
     }
@@ -125,11 +152,21 @@ impl UiNode {
     /// On a dialog: pressing this container settles the dialog with `value`. The client
     /// settles it itself, so the view never sees that press. An identifier, not a payload.
     pub fn answer(self, value: impl Into<String>) -> Self {
-        self.prop("answer", value.into()).on("press")
+        self.prop("answer", value.into()).on(UiEventKind::Press)
     }
 
     pub fn direction(self, direction: Direction) -> Self {
         self.prop("direction", direction.as_str())
+    }
+
+    /// How free space is shared along the main axis of a stack or button.
+    pub fn justify(self, justify: Justify) -> Self {
+        self.prop("justify", justify.as_str())
+    }
+
+    /// How children sit on the cross axis of a stack or button, or a text run in its box.
+    pub fn align(self, align: Align) -> Self {
+        self.prop("align", align.as_str())
     }
 
     pub fn gap(self, gap: Length) -> Self {
@@ -188,6 +225,20 @@ impl UiNode {
         &self.properties
     }
 
+    /// The events the node raises.
+    pub fn events(&self) -> &[UiEventKind] {
+        &self.events
+    }
+
+    /// The id this node has under `parent` (`None` at the root): the dot-joined path of
+    /// keys, or an input's own key.
+    pub(crate) fn id_under(&self, parent: Option<&str>) -> String {
+        match parent {
+            Some(parent) if !self.input => format!("{parent}.{}", self.key),
+            _ => self.key.clone(),
+        }
+    }
+
     pub fn child_nodes(&self) -> &[UiNode] {
         &self.children
     }
@@ -205,10 +256,7 @@ impl UiNode {
                 self.key
             ));
         }
-        let id = match parent {
-            Some(parent) => format!("{parent}.{}", self.key),
-            None => self.key.clone(),
-        };
+        let id = self.id_under(parent);
         if !seen.insert(id.clone()) {
             return Err(format!("the id '{id}' occurs twice in the tree"));
         }
@@ -225,7 +273,10 @@ impl UiNode {
             id: &id,
             node_type: &self.node_type,
             required_component_version: self.required_component_version,
-            properties: &self.properties,
+            properties: WireProperties {
+                events: &self.events,
+                rest: &self.properties,
+            },
             children,
             fallback,
         })
@@ -242,10 +293,19 @@ struct WireNode<'a> {
     node_type: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     required_component_version: Option<u32>,
-    properties: &'a Map<String, Value>,
+    properties: WireProperties<'a>,
     children: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fallback: Option<Value>,
+}
+
+/// A node's `properties`: the declared events next to everything else.
+#[derive(Serialize)]
+struct WireProperties<'a> {
+    #[serde(skip_serializing_if = "<[UiEventKind]>::is_empty")]
+    events: &'a [UiEventKind],
+    #[serde(flatten)]
+    rest: &'a Map<String, Value>,
 }
 
 fn is_key(key: &str) -> bool {
@@ -255,10 +315,13 @@ fn is_key(key: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// A length, as a fraction of the view's basis (the smaller side of its box).
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// A length, as a fraction of the view's basis (the smaller side of its box): `UiSize` on
+/// the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Length {
     basis: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     max_of_cross: Option<f64>,
 }
 
@@ -282,10 +345,7 @@ impl Length {
 
 impl From<Length> for Value {
     fn from(l: Length) -> Self {
-        match l.max_of_cross {
-            Some(max) => json!({ "basis": l.basis, "maxOfCross": max }),
-            None => json!({ "basis": l.basis }),
-        }
+        serde_json::to_value(l).expect("a length serializes")
     }
 }
 
@@ -300,6 +360,48 @@ impl Direction {
         match self {
             Self::Vertical => "vertical",
             Self::Horizontal => "horizontal",
+        }
+    }
+}
+
+/// How free space is shared along a stack's main axis (`UiComponentJustify`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Justify {
+    Start,
+    Center,
+    End,
+    SpaceBetween,
+}
+
+impl Justify {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Center => "center",
+            Self::End => "end",
+            Self::SpaceBetween => "space-between",
+        }
+    }
+}
+
+/// Cross-axis alignment (`UiComponentAlignments`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Start,
+    Center,
+    End,
+    Stretch,
+    Baseline,
+}
+
+impl Align {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Center => "center",
+            Self::End => "end",
+            Self::Stretch => "stretch",
+            Self::Baseline => "baseline",
         }
     }
 }
@@ -389,63 +491,173 @@ impl PatchOp {
         }
     }
 
+    /// Set every property a typed struct carries (its serialized fields): the structured
+    /// way to change several properties of a node, `None` fields left out.
+    pub fn update(node_id: impl Into<String>, properties: &impl Serialize) -> Self {
+        let properties = match serde_json::to_value(properties) {
+            Ok(Value::Object(map)) => map,
+            _ => Map::new(),
+        };
+        Self::SetProperties {
+            node_id: node_id.into(),
+            properties,
+            removed: vec![],
+        }
+    }
+
     /// `UiPatchOperation` on the wire.
-    pub(crate) fn to_wire(&self) -> Result<Value, String> {
+    pub(crate) fn to_wire(&self) -> Result<WireOp, String> {
         let op = match self {
             Self::SetProperties {
                 node_id,
                 properties,
                 removed,
-            } => {
-                let mut op =
-                    json!({ "op": "set-properties", "nodeId": node_id, "properties": properties });
-                if !removed.is_empty() {
-                    op["removedProperties"] = json!(removed);
-                }
-                op
-            }
+            } => WireOp {
+                properties: Some(properties.clone()),
+                removed_properties: (!removed.is_empty()).then(|| removed.clone()),
+                ..WireOp::new(PatchKind::SetProperties, node_id)
+            },
             Self::Insert {
                 parent_id,
                 index,
                 node,
             } => {
+                let id = node.id_under(Some(parent_id));
                 let node = node.to_wire(Some(parent_id))?;
-                json!({ "op": "insert-node", "nodeId": node["id"], "parentId": parent_id,
-                        "index": index, "node": node })
+                WireOp {
+                    parent_id: Some(parent_id.clone()),
+                    index: Some(*index),
+                    node: Some(node),
+                    ..WireOp::new(PatchKind::InsertNode, &id)
+                }
             }
-            Self::Remove { node_id } => json!({ "op": "remove-node", "nodeId": node_id }),
+            Self::Remove { node_id } => WireOp::new(PatchKind::RemoveNode, node_id),
             Self::Replace { node_id, node } => {
                 let parent = node_id.rsplit_once('.').map(|(p, _)| p);
                 let key = node_id.rsplit('.').next().unwrap_or(node_id);
                 let mut node = node.clone();
                 node.key = key.to_string();
-                let node = node.to_wire(parent)?;
-                json!({ "op": "replace-node", "nodeId": node_id, "node": node })
+                WireOp {
+                    node: Some(node.to_wire(parent)?),
+                    ..WireOp::new(PatchKind::ReplaceNode, node_id)
+                }
             }
             Self::Move {
                 node_id,
                 parent_id,
                 index,
-            } => {
-                json!({ "op": "move-node", "nodeId": node_id, "parentId": parent_id, "index": index })
-            }
+            } => WireOp {
+                parent_id: Some(parent_id.clone()),
+                index: Some(*index),
+                ..WireOp::new(PatchKind::MoveNode, node_id)
+            },
         };
         Ok(op)
     }
 }
 
-/// `UiPatch` on the wire.
-pub(crate) fn patch_to_wire(from: i64, ops: &[PatchOp]) -> Result<Value, String> {
+/// `UiPatchOperations`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum PatchKind {
+    SetProperties,
+    InsertNode,
+    RemoveNode,
+    ReplaceNode,
+    MoveNode,
+}
+
+/// `UiPatchOperation` (member order as `MacroDeck.Ui.Model` writes it).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WireOp {
+    op: PatchKind,
+    node_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    properties: Option<Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    removed_properties: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node: Option<Value>,
+}
+
+impl WireOp {
+    fn new(op: PatchKind, node_id: &str) -> Self {
+        Self {
+            op,
+            node_id: node_id.to_string(),
+            parent_id: None,
+            index: None,
+            properties: None,
+            removed_properties: None,
+            node: None,
+        }
+    }
+}
+
+/// `UiPatch`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WirePatch {
+    from_revision: i64,
+    to_revision: i64,
+    operations: Vec<WireOp>,
+}
+
+/// `UiTree`: a whole tree at a revision, with the surface it is drawn on.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WireTree {
+    revision: i64,
+    surface: WireSurface,
+    /// The root, as [`UiNode::to_wire`] wrote it.
+    root: Value,
+}
+
+/// `UiSurface` (member order as `MacroDeck.Ui.Model` writes it).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WireSurface {
+    kind: super::SurfaceKind,
+    session_mode: super::SessionMode,
+    attributes: Map<String, Value>,
+}
+
+impl WireTree {
+    pub(crate) fn new(revision: i64, surface: &super::UiSurface, root: Value) -> Self {
+        Self {
+            revision,
+            surface: WireSurface {
+                kind: surface.kind.clone(),
+                session_mode: surface.session_mode.clone(),
+                attributes: surface.attributes.clone(),
+            },
+            root,
+        }
+    }
+}
+
+/// `UiPatch` on the wire: one revision on from `from`.
+pub(crate) fn patch_to_wire(from: i64, ops: &[PatchOp]) -> Result<WirePatch, String> {
     let operations = ops
         .iter()
         .map(PatchOp::to_wire)
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(json!({ "fromRevision": from, "toRevision": from + 1, "operations": operations }))
+    Ok(WirePatch {
+        from_revision: from,
+        to_revision: from + 1,
+        operations,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn ids_are_composed_from_keys() {
@@ -455,7 +667,7 @@ mod tests {
             .child(UiNode::text("readout", "40%"))
             .child(
                 UiNode::new("ui.slider", "level")
-                    .on("change")
+                    .on(UiEventKind::Change)
                     .prop("level", 0.4),
             );
         assert_eq!(
@@ -472,6 +684,22 @@ mod tests {
     }
 
     #[test]
+    fn an_input_is_named_by_its_own_key() {
+        let root = UiNode::new("widget-configuration", "root").child(
+            UiNode::new("widget-properties", "properties")
+                .child(UiNode::input("string", "label").prop("value", "Hi")),
+        );
+        let wire = root.to_wire(None).unwrap();
+        assert_eq!(wire["children"][0]["id"], "root.properties");
+        assert_eq!(wire["children"][0]["children"][0]["id"], "label");
+        // Inputs share one namespace: the same key twice is refused.
+        let twice = UiNode::stack("r")
+            .child(UiNode::input("string", "a"))
+            .child(UiNode::stack("s").child(UiNode::input("string", "a")));
+        assert!(twice.to_wire(None).is_err());
+    }
+
+    #[test]
     fn a_fallback_and_a_version_are_written() {
         let node = UiNode::new("ui.slider", "level")
             .component_version(2)
@@ -484,9 +712,9 @@ mod tests {
 
     #[test]
     fn an_answer_declares_the_press() {
-        let b = UiNode::button("b").on("press").answer("x");
+        let b = UiNode::button("b").on(UiEventKind::Press).answer("x");
         assert_eq!(b.properties()["answer"], "x");
-        assert_eq!(b.properties()["events"], json!(["press"]));
+        assert_eq!(b.events(), [UiEventKind::Press]);
     }
 
     #[test]
@@ -501,20 +729,23 @@ mod tests {
 
     #[test]
     fn patches_name_nodes_by_id() {
-        let patch = patch_to_wire(
-            3,
-            &[
-                PatchOp::set("volume.readout", "text", "55%"),
-                PatchOp::Insert {
-                    parent_id: "volume".into(),
-                    index: 1,
-                    node: UiNode::text("hint", "Drag"),
-                },
-                PatchOp::Replace {
-                    node_id: "volume.level".into(),
-                    node: UiNode::text("whatever", "gone"),
-                },
-            ],
+        let patch = serde_json::to_value(
+            patch_to_wire(
+                3,
+                &[
+                    PatchOp::set("volume.readout", "text", "55%"),
+                    PatchOp::Insert {
+                        parent_id: "volume".into(),
+                        index: 1,
+                        node: UiNode::text("hint", "Drag"),
+                    },
+                    PatchOp::Replace {
+                        node_id: "volume.level".into(),
+                        node: UiNode::text("whatever", "gone"),
+                    },
+                ],
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(patch["fromRevision"], 3);

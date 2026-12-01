@@ -1,7 +1,7 @@
 // capability/widget_types/client.rs — registering widget types (the `widget-types` host API).
 
-use super::ops::{RegisterArguments, UnregisterArguments};
-use super::{WidgetType, WidgetTypeRegistration};
+use super::ops::{GetDataArguments, RegisterArguments, UnregisterArguments};
+use super::{StoredWidget, WidgetType, WidgetTypeRegistration};
 use crate::md_protocol::wire::{ProtocolError, codes};
 use crate::md_protocol::{MdClient, host_ops};
 
@@ -36,6 +36,22 @@ impl MdClient {
         };
         self.invoke_op(host_ops::WIDGET_TYPES_UNREGISTER, Some(arguments))
             .map(|_| ())
+    }
+
+    /// A widget's saved configuration at this moment (`widgets/get-data`), for a widget of
+    /// one of the plugin's own types: an action or a dialog outlives the press that started
+    /// it, and the user may have changed the widget meanwhile. `Ok(None)` for a widget that
+    /// does not exist or is not the plugin's, and on a Macro Deck that predates the call:
+    /// treat it as "not known". Blocks.
+    pub fn widget_data(&self, widget_id: &str) -> Result<Option<StoredWidget>, ProtocolError> {
+        let arguments = GetDataArguments { widget_id };
+        let data = match self.invoke_op(host_ops::WIDGETS_GET_DATA, Some(arguments)) {
+            Ok(data) => data,
+            Err(e) if e.code == codes::CAPABILITY_UNSUPPORTED => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        // No result (or an empty one) for a widget the plugin may not read.
+        Ok(serde_json::from_value::<StoredWidget>(data).ok())
     }
 
     /// The qualified id of one of the plugin's widget types (`plugin.id::id`): what a

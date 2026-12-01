@@ -10,6 +10,7 @@
 //! use a translucent grey, which sits on either theme's background.
 
 use super::tree::{Length, TextRole, TextWeight, UiNode};
+use super::vocab::UiEventKind;
 
 /// The face of a choice: 15 % grey, visible on both the dark and the light theme. A reader
 /// that predates eight-digit colours draws its accent instead.
@@ -104,7 +105,7 @@ impl UiNode {
         Self::button(key)
             .background("transparent")
             .padding(sizes::CHOICE_PADDING)
-            .on("press")
+            .on(UiEventKind::Press)
             .child(
                 Self::text("text", text)
                     .size(sizes::DETAIL)
@@ -128,7 +129,7 @@ mod tests {
         let row = &node["children"][0];
         assert_eq!(row["id"], "lights.kitchen");
         assert_eq!(row["properties"]["answer"], "kitchen");
-        assert_eq!(row["properties"]["events"], json!(["press"]));
+        assert_eq!(row["properties"]["events"], json!(["press"]), "on the wire");
         assert_eq!(row["properties"]["background"], CHOICE_FACE);
         assert_eq!(row["children"][0]["id"], "lights.kitchen.title");
         assert_eq!(row["children"][1]["properties"]["role"], "secondary");
