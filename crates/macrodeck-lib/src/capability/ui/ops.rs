@@ -138,6 +138,9 @@ pub(crate) struct SurfaceAttributes {
     pub data: Option<Map<String, Value>>,
     #[serde(deserialize_with = "lenient")]
     pub sample: Option<bool>,
+    /// The radius the tile is drawn with, in reference pixels (`UiWidgetSurfaceAttributes`).
+    #[serde(deserialize_with = "lenient")]
+    pub corner_radius: Option<i32>,
     #[serde(deserialize_with = "lenient")]
     pub culture: Option<String>,
     #[serde(deserialize_with = "lenient")]

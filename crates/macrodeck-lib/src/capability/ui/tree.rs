@@ -323,7 +323,22 @@ pub struct Length {
     basis: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_of_cross: Option<f64>,
+    /// A cap in cells (`UiLength.Cell`, 120 reference pixels): a length that stops growing
+    /// with the tile, such as the clearance of its corner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_of_cell: Option<f64>,
 }
+
+/// The reference pixels of one cell (`UiLength.Cell`): what a 1x1 tile measures.
+pub const CELL: f64 = 120.0;
+
+/// The corner radius Macro Deck draws a tile with when the surface states none
+/// (`UiWidgetSafeArea.DefaultCornerRadius`), in reference pixels.
+pub const DEFAULT_CORNER_RADIUS: i32 = 22;
+
+/// The inset a tile keeps whatever its corner (`UiWidgetSafeArea.BreathingRoom`): the
+/// default gap between two tiles, in reference pixels.
+pub const BREATHING_ROOM: f64 = 12.0;
 
 impl Length {
     /// `fraction` × the basis.
@@ -331,7 +346,28 @@ impl Length {
         Self {
             basis: fraction,
             max_of_cross: None,
+            max_of_cell: None,
         }
+    }
+
+    /// `fraction` × the basis, but at most `reference_pixels` (a cell is [`CELL`]): a length
+    /// that grows with a small tile and stops on a large one (`UiLength.Capped`).
+    pub fn capped(fraction: f64, reference_pixels: f64) -> Self {
+        Self {
+            max_of_cell: Some(reference_pixels / CELL),
+            ..Self::basis(fraction)
+        }
+    }
+
+    /// The inset a tile drawn with `corner_radius` reference pixels keeps between its content
+    /// and its edge (`UiWidgetSafeArea.LengthFor`): what the rounded corner cuts off on its
+    /// diagonal, `r (1 - 1/sqrt 2)`, but never less than [`BREATHING_ROOM`]. Use it as the
+    /// padding of a tile's root; [`UiSurface::safe_area`](super::UiSurface::safe_area) reads
+    /// the radius from the surface.
+    pub fn widget_safe_area(corner_radius: i32) -> Self {
+        let clearance = 1.0 - 1.0 / std::f64::consts::SQRT_2;
+        let inset = BREATHING_ROOM.max(clearance * f64::from(corner_radius.max(0)));
+        Self::capped(inset / CELL, inset)
     }
 
     /// `fraction` × the basis, but at most `max` × the containing stack's cross extent.
@@ -339,6 +375,7 @@ impl Length {
         Self {
             basis: fraction,
             max_of_cross: Some(max),
+            max_of_cell: None,
         }
     }
 }
@@ -681,6 +718,19 @@ mod tests {
                 ]
             })
         );
+    }
+
+    #[test]
+    fn the_safe_area_follows_the_corner_with_a_floor() {
+        // A square or small corner keeps the breathing room: 12 of 120.
+        let square = serde_json::to_value(Length::widget_safe_area(0)).unwrap();
+        assert_eq!(square, json!({ "basis": 0.1, "maxOfCell": 0.1 }));
+        assert_eq!(Length::widget_safe_area(-5), Length::widget_safe_area(0));
+        // A large corner intrudes more: 60 * (1 - 1/sqrt 2) = 17.57.
+        let round = serde_json::to_value(Length::widget_safe_area(60)).unwrap();
+        let basis = round["basis"].as_f64().unwrap();
+        assert!((basis - 17.573593 / 120.0).abs() < 1e-6, "{basis}");
+        assert_eq!(round["maxOfCell"], round["basis"]);
     }
 
     #[test]

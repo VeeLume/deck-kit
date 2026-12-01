@@ -201,6 +201,21 @@ impl UiSurface {
         self.known.sample == Some(true)
     }
 
+    /// The corner radius the tile is drawn with, in reference pixels: the folder's, else
+    /// the profile's default. A surface that states none (a preview) answers the default.
+    pub fn corner_radius(&self) -> i32 {
+        self.known
+            .corner_radius
+            .unwrap_or(tree::DEFAULT_CORNER_RADIUS)
+    }
+
+    /// The padding a tile keeps so its content clears its rounded corner
+    /// ([`Length::widget_safe_area`] of [`corner_radius`](Self::corner_radius)): put it on
+    /// the tile's root.
+    pub fn safe_area(&self) -> Length {
+        Length::widget_safe_area(self.corner_radius())
+    }
+
     /// For a dialog, what the opener passed with [`Modal::data`]; for a widget or preview,
     /// the widget's stored (or draft) data.
     pub fn data(&self) -> Option<&Map<String, Value>> {

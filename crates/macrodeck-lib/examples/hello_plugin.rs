@@ -360,6 +360,8 @@ struct HelloTile {
     /// Whether the tile takes the presses (no press flow bound yet) or leaves them to the
     /// user's flows: a tree that declares a press event takes every press.
     claims: bool,
+    /// The padding that keeps the content clear of the tile's rounded corner.
+    safe_area: Length,
     /// A preview's own state: it has no widget to share it with.
     local: TileState,
 }
@@ -402,6 +404,7 @@ impl HelloTile {
             light,
             art,
             claims,
+            safe_area: surface.safe_area(),
             local: TileState::default(),
         }
     }
@@ -427,18 +430,21 @@ impl UiView for HelloTile {
         let mut tile = UiNode::button("tile")
             .justify(Justify::Center)
             .align(Align::Center)
-            .gap(Length::basis(0.04));
+            // Clear of the rounded corner; the content below fits inside it: 0.4 + 0.15 +
+            // 0.1 + two gaps of 0.02, within the 0.8 the padding leaves.
+            .padding(self.safe_area)
+            .gap(Length::basis(0.02));
         if self.claims {
             tile = tile.on_all([UiEventKind::PressStart, UiEventKind::PressEnd]);
         }
         if let Some(art) = &self.art {
-            tile = tile.child(UiNode::image("art", art).size(Length::basis(0.5)));
+            tile = tile.child(UiNode::image("art", art).size(Length::basis(0.4)));
         }
-        tile = tile.child(UiNode::text("label", self.caption(cx)).size(Length::basis(0.16)));
+        tile = tile.child(UiNode::text("label", self.caption(cx)).size(Length::basis(0.15)));
         if let Some(light) = &self.light {
             tile = tile.child(
                 UiNode::text("light", light.as_str())
-                    .size(Length::basis(0.11))
+                    .size(Length::basis(0.1))
                     .role(TextRole::Secondary),
             );
         }
