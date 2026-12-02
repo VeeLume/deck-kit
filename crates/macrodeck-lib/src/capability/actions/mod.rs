@@ -668,13 +668,22 @@ impl OptionsResult {
 
 /// One state a button can be in. `id` is persisted in the user's profile: stable
 /// lowercase kebab-case, never renamed.
+///
+/// Everything but `id` and `label` is how a button looks in this state until the user styles
+/// it: Macro Deck applies it only when a button adopts the state for the first time.
 #[derive(Debug, Clone)]
 pub struct StateDef {
     pub id: String,
+    /// The state's name.
     pub label: String,
-    /// `#rrggbb`, applied only when a button adopts the state for the first time.
+    /// The button's label (`None`: the state's name; empty: no label).
+    pub button_label: Option<String>,
+    /// `#rrggbb` (`None`: the button's default).
     pub background_color: Option<String>,
+    /// `#rrggbb` (`None`: the button's default).
     pub label_color: Option<String>,
+    /// The button's icon, as an id of Macro Deck's icon packs (`None`: no icon).
+    pub icon_id: Option<String>,
 }
 
 impl StateDef {
@@ -682,9 +691,17 @@ impl StateDef {
         Self {
             id: id.into(),
             label: label.into(),
+            button_label: None,
             background_color: None,
             label_color: None,
+            icon_id: None,
         }
+    }
+    /// The button's label in this state, instead of the state's name. Empty for an icon-only
+    /// state, e.g. when [`Action::icon`] already draws the text.
+    pub fn button_label(mut self, label: impl Into<String>) -> Self {
+        self.button_label = Some(label.into());
+        self
     }
     pub fn background(mut self, color: impl Into<String>) -> Self {
         self.background_color = Some(color.into());
@@ -692,6 +709,12 @@ impl StateDef {
     }
     pub fn label_color(mut self, color: impl Into<String>) -> Self {
         self.label_color = Some(color.into());
+        self
+    }
+    /// An icon from Macro Deck's icon packs. Only an id the host can resolve: an unknown one
+    /// is stored on the button, shows no icon, and the user has to clear it by hand.
+    pub fn icon_id(mut self, id: impl Into<String>) -> Self {
+        self.icon_id = Some(id.into());
         self
     }
 }

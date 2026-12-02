@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 
 use crate::capability::actions::{
     CancelToken, ExecuteRequest, IconSnapshot, Interactions, OptionsRequest, OptionsResult, Param,
-    RiskCategory, StateSnapshot,
+    RiskCategory, StateDef, StateSnapshot,
 };
 use crate::md_protocol::MdClient;
 use crate::md_protocol::wire::or_default;
@@ -219,13 +219,34 @@ pub(crate) struct StateDto {
     pub default_appearance: Option<Appearance>,
 }
 
+/// `ActionStateAppearanceDto`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Appearance {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub background_color: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label_color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_id: Option<String>,
+}
+
+impl Appearance {
+    /// `None` when the state sets none of it.
+    fn of(state: &StateDef) -> Option<Self> {
+        let any = state.button_label.is_some()
+            || state.background_color.is_some()
+            || state.label_color.is_some()
+            || state.icon_id.is_some();
+        any.then(|| Self {
+            label: state.button_label.clone(),
+            background_color: state.background_color.clone(),
+            label_color: state.label_color.clone(),
+            icon_id: state.icon_id.clone(),
+        })
+    }
 }
 
 impl From<Option<&StateSnapshot>> for StateResult {
@@ -237,19 +258,15 @@ impl From<Option<&StateSnapshot>> for StateResult {
                 active_state_id: None,
             };
         };
-        let states =
-            s.states
-                .iter()
-                .map(|d| StateDto {
-                    id: d.id.clone(),
-                    label: d.label.clone(),
-                    default_appearance: (d.background_color.is_some() || d.label_color.is_some())
-                        .then(|| Appearance {
-                            background_color: d.background_color.clone(),
-                            label_color: d.label_color.clone(),
-                        }),
-                })
-                .collect();
+        let states = s
+            .states
+            .iter()
+            .map(|d| StateDto {
+                id: d.id.clone(),
+                label: d.label.clone(),
+                default_appearance: Appearance::of(d),
+            })
+            .collect();
         Self {
             has_value: true,
             states,
@@ -359,6 +376,46 @@ mod tests {
         }))
         .unwrap();
         parse_op(KIND, &call)
+    }
+
+    #[test]
+    fn a_states_default_appearance() {
+        let snapshot = StateSnapshot::new(
+            vec![
+                StateDef::new("plain", "Plain"),
+                StateDef::new("icon-only", "Icon only").button_label(""),
+                StateDef::new("named", "Named")
+                    .button_label("Go")
+                    .background("#112233")
+                    .label_color("#ffffff")
+                    .icon_id("pack.go"),
+                StateDef::new("pictured", "Pictured").icon_id("pack.go"),
+            ],
+            None,
+        );
+        let result = serde_json::to_value(StateResult::from(Some(&snapshot))).unwrap();
+        assert_eq!(
+            result["states"],
+            json!([
+                { "id": "plain", "label": "Plain" },
+                { "id": "icon-only", "label": "Icon only", "defaultAppearance": { "label": "" } },
+                {
+                    "id": "named",
+                    "label": "Named",
+                    "defaultAppearance": {
+                        "label": "Go",
+                        "backgroundColor": "#112233",
+                        "labelColor": "#ffffff",
+                        "iconId": "pack.go",
+                    },
+                },
+                {
+                    "id": "pictured",
+                    "label": "Pictured",
+                    "defaultAppearance": { "iconId": "pack.go" },
+                },
+            ])
+        );
     }
 
     #[test]
