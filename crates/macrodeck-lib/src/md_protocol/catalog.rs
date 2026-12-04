@@ -10,9 +10,11 @@ pub(crate) mod asset_kinds {
     pub(crate) const ACTION_ICON: &str = "action-icon";
     /// An image a UI tree shows (`ui/register-resource`).
     pub(crate) const UI_RESOURCE: &str = "ui-resource";
+    /// A bundled icon pack archive (development sync, `icon-packs/sync-bundled`).
+    pub(crate) const ICON_PACK: &str = "icon-pack";
 
     #[cfg(test)]
-    pub(crate) const ALL: &[&str] = &[ICON, ACTION_ICON, UI_RESOURCE];
+    pub(crate) const ALL: &[&str] = &[ICON, ACTION_ICON, UI_RESOURCE, ICON_PACK];
 }
 
 /// The asset kinds the host sends this crate over `host.asset.*`: an icon of a device's
@@ -76,6 +78,7 @@ pub(crate) mod host_ops {
     pub(crate) const DEVICES_WIDGET_ICON: HostOp = op("devices", "widget-icon");
     pub(crate) const DEVICES_KEY_IMAGE: HostOp = op("devices", "key-image");
     pub(crate) const DEVICES_CLOSE: HostOp = op("devices", "close");
+    pub(crate) const ICON_PACKS_SYNC_BUNDLED: HostOp = op("icon-packs", "sync-bundled");
 
     #[cfg(test)]
     pub(crate) const ALL: &[HostOp] = &[
@@ -113,6 +116,7 @@ pub(crate) mod host_ops {
         DEVICES_WIDGET_ICON,
         DEVICES_KEY_IMAGE,
         DEVICES_CLOSE,
+        ICON_PACKS_SYNC_BUNDLED,
     ];
 }
 

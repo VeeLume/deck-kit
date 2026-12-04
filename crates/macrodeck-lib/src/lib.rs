@@ -21,6 +21,7 @@ mod health;
 mod hooks;
 mod host_log;
 mod host_watch;
+mod icon_packs;
 mod launch;
 pub mod md_protocol;
 mod plugin;

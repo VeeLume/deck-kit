@@ -32,6 +32,7 @@ use crate::health::{self, Info, SessionStatus};
 use crate::hooks::{AppHooks, HookEvent};
 use crate::host_log;
 use crate::host_watch;
+use crate::icon_packs::BundledIconPacks;
 use crate::launch::{LaunchConfig, Mode};
 use crate::md_protocol::{MdClient, host_apis};
 use crate::plugin::Plugin;
@@ -86,22 +87,22 @@ pub(crate) fn run(plugin: Plugin, cfg: LaunchConfig) -> anyhow::Result<()> {
     let icon = crate::launch::plugin_dir()
         .and_then(|dir| PluginIcon::from_manifest(&dir))
         .map(Arc::new);
+    let icon_packs = BundledIconPacks::from_env(&cx);
 
     // ---------- runtime thread ----------
     // The session starts only once hooks and actions are initialised, so the host can
     // never invoke an action before its `init`.
     let (ready_tx, ready_rx) = bounded::<()>(1);
     let dispatcher = {
-        let (cx, registry, hooks, adapters, icon) = (
-            cx.clone(),
-            registry.clone(),
-            plugin.hooks,
-            plugin.adapters,
-            icon.clone(),
-        );
+        let (cx, registry, hooks, adapters) =
+            (cx.clone(), registry.clone(), plugin.hooks, plugin.adapters);
+        let uploads = OnConnect {
+            icon: icon.clone(),
+            icon_packs,
+        };
         std::thread::Builder::new()
             .name("macrodeck-runtime".into())
-            .spawn(move || dispatch_loop(cx, registry, hooks, adapters, icon, rt_rx, ready_tx))?
+            .spawn(move || dispatch_loop(cx, registry, hooks, adapters, uploads, rt_rx, ready_tx))?
     };
     let _ = ready_rx.recv();
 
@@ -156,12 +157,19 @@ pub(crate) fn run(plugin: Plugin, cfg: LaunchConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What goes to the host again with every connection, off the session thread.
+struct OnConnect {
+    icon: Option<Arc<PluginIcon>>,
+    /// The development sync of bundled icon packs, when the environment asks for it.
+    icon_packs: Option<Arc<BundledIconPacks>>,
+}
+
 fn dispatch_loop(
     cx: Context,
     registry: Arc<ActionRegistry>,
     hooks: AppHooks,
     adapters: Vec<Arc<dyn deck_core::Adapter + Send + Sync>>,
-    icon: Option<Arc<PluginIcon>>,
+    on_connect: OnConnect,
     rx: Receiver<RuntimeMsg>,
     ready: Sender<()>,
 ) {
@@ -183,7 +191,10 @@ fn dispatch_loop(
             }) => {
                 // The host takes the icon with each connection; the upload waits for its
                 // acknowledgements, so it gets a thread of its own.
-                if let Some(icon) = &icon {
+                if let Some(icon_packs) = &on_connect.icon_packs {
+                    icon_packs.request();
+                }
+                if let Some(icon) = &on_connect.icon {
                     let (icon, client) = (icon.clone(), cx.md().clone());
                     let spawned = std::thread::Builder::new()
                         .name("macrodeck-icon".into())

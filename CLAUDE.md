@@ -86,6 +86,7 @@ Same shape as `streamdeck-lib`, so the two read alike:
 | — | `capability/devices/` | the `device-provider` capability at local id `provider`, versions 1 to 3: `describe`, `devices` answer the devices the runtime keeps; `session.open` / `session.surface` / `session.key-images` / `session.close` drive the sessions in `hub.rs` and reach the plugin's `DeviceProvider`; registration, presence, interactions, icons and key-image fetches go out through the `devices` host API |
 | — | `capability/ui/` | the `ui` capability at local id `provider`, version 1, UI model 3 to 4: `describe` answers the provider's surfaces (dialogs by default); `session.open` / `session.snapshot` / `session.event` / `session.flush` / `session.close` drive the sessions in `hub.rs` (one lock and one ordered sender thread per session) and reach the plugin's `UiView`; `modal.result` wakes the opener. Trees (`tree.rs`), patches and faults go out through the `ui` host API, a modal through `action-interactions/show-modal` or `ui/origin.show-modal` |
 | `deck_core::init` (log file) | `host_log` (`init`, `init_with`, `host_log_layer`) | the log file plus a `tracing` layer that forwards to the host as `log.publish` batches |
+| — | `icon_packs.rs` (internal) | development sync of `manifest.json` `bundledIconPacks` over `icon-packs/sync-bundled` (see "Bundled icon packs") |
 | — | `capability/mod.rs` (internal) | the trait one capability kind implements and `parse_op`; the session dispatches by `kind` and knows nothing else about it |
 
 **Source layout.** One folder per capability kind under `src/capability/<kind>/`: `mod.rs` the public API (the trait a plugin implements and its types), `ops.rs` the typed operations and wire DTOs, `registry.rs` the `Capability` implementation, `client.rs` the kind's `impl MdClient` helpers (`publish_event`, `config_*`, `refresh_variables`, …) with their argument structs. A kind's code, its host calls included, stays in its folder; `md_protocol/` grows only with protocol-level messages and names, never with a kind's helpers. A single-file kind (`icon.rs`) is fine while it stays small. State a kind keeps across invocations and shares with its client helpers (the layout catalogue, the devices and their sessions) is a type in the kind's folder (`catalog.rs`, `hub.rs`) held by `MdClient`. Everything public is re-exported from the crate root and the prelude, so paths plugins use do not depend on this layout.
@@ -883,6 +884,15 @@ Plugin::new().add_action(PickLight).ui_provider(Dialogs)
 ### Plugin icon
 
 Name the icon in `manifest.json` (`"icon": "icon.svg"`, next to the executable); the runtime declares the `icons` kind and uploads it on every connect. Nothing to write in code.
+
+### Bundled icon packs
+
+Declare them in `manifest.json` (`"bundledIconPacks": [{"key": "sck3", "path": "icon-packs/sck3.macroDeckIconPack"}]`, path relative to the manifest, `/` separators). An installed plugin needs nothing more: the host imports the packs from the package. A plugin started by hand has no package, so in a development run the runtime syncs them itself (`icon_packs.rs`, like the .NET SDK's `BundledIconPackSync`): on every connect, off the session thread, it reads every pack, calls `icon-packs/sync-bundled` with key, content hash and length, uploads the archives the host answers in `uploadRequired` (asset kind `icon-pack`), syncs again, and rebuilds the open UI views when the host answers `changed`.
+
+- On only when `MACRO_DECK_PLUGIN_BUNDLED_ICON_PACKS` is `sync` or `watch`; `macrodeck-plugin run` sets it for a self-registering run. `watch` also syncs again 300 ms after the manifest or a pack file changed (polled).
+- The packs are read below `MACRO_DECK_PLUGIN_BUNDLED_ICON_PACKS_ROOT` if set (the CLI sets it only with `--project`), else in the plugin's directory: the folder of the executable or up to two above it that holds `manifest.json`. A Rust plugin with the exe in `bundle/out/win-x64/` and the manifest in `bundle/` is found that way.
+- A key missing, an unsafe path or one pack unreadable skips the whole sync (with a warning): the host removes a key the set leaves out. A pack over 8 MiB cannot be synced; install the built plugin instead.
+- `CAPABILITY_UNSUPPORTED` turns the sync off for the run; any other refusal (`ICON_PACK_SYNC_NOT_ALLOWED` for a managed session, `ICON_PACK_INVALID`) is logged and tried again on the next connect.
 
 ---
 
