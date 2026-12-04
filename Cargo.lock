@@ -374,7 +374,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "deck-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "chrono",
  "crossbeam-channel",
@@ -389,7 +389,7 @@ dependencies = [
 
 [[package]]
 name = "deck-input"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "bitflags 2.13.2",
  "crossbeam-channel",
@@ -401,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "deck-macros"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -631,7 +631,7 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "hello-shared"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "crossbeam-channel",
  "deck-core",
@@ -989,7 +989,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "macrodeck-lib"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1019,7 +1019,7 @@ dependencies = [
 
 [[package]]
 name = "macrodeck-macros"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1657,7 +1657,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "streamdeck-lib"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1673,7 +1673,7 @@ dependencies = [
 
 [[package]]
 name = "streamdeck-views-macros"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "darling",
  "proc-macro2",

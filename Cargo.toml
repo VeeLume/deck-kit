@@ -13,7 +13,7 @@ members = [
 
 # Lockstep versioning: every crate shares one version and one `v<version>` tag.
 [workspace.package]
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 authors = ["veelume"]
 license = "MIT OR Apache-2.0"
