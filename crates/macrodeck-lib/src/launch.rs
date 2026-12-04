@@ -51,10 +51,13 @@ fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-/// The plugin's directory: where its `manifest.json` is. That is next to the executable,
-/// or two levels up when the package keeps each platform's executable under
-/// `runtimes/<rid>/`, as `macrodeck-plugin build` lays it out.
-pub(crate) fn plugin_dir() -> Option<PathBuf> {
+/// The plugin's directory: where its `manifest.json` is, and what the manifest's relative
+/// paths (`icon`, `bundledIconPacks`) start from. That is the executable's folder or one of
+/// the two above it, the first that holds a `manifest.json`: next to the executable, two
+/// levels up when the package keeps each platform's executable under `runtimes/<rid>/`
+/// (as `macrodeck-plugin build` lays it out), or `bundle/` for an executable built into
+/// `bundle/out/<rid>/`. `None` when there is none.
+pub fn plugin_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     plugin_dir_of(&exe)
 }

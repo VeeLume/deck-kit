@@ -34,7 +34,7 @@ use syn::{
 /// `#[param(..)]` options: `label = ".."` (default: the field name, humanized),
 /// `description = ".."`, `placeholder = ".."`, `required`, `searchable`,
 /// `only_when("parameter", "value", ..)` and one editor: `text`, `multiline`, `number`,
-/// `toggle`, `dynamic`, `color`, `file`, `folder`, `slider(min = .., max = ..)`,
+/// `toggle`, `dynamic`, `color`, `file`, `folder`, `icon`, `image`, `slider(min = .., max = ..)`,
 /// `choices("value" = "Label", ..)`. Without an editor the field type picks one
 /// (`ParamType`): text for `String`, a toggle for `bool`, a number for numeric types.
 #[proc_macro_derive(ActionParams, attributes(param, setting))]
@@ -142,6 +142,8 @@ fn parse_opts(field: &syn::Field) -> syn::Result<Opts> {
                     "color" => Some(simple("color")),
                     "file" => Some(simple("file")),
                     "folder" => Some(simple("folder")),
+                    "icon" => Some(simple("icon")),
+                    "image" => Some(simple("image")),
                     "slider" => {
                         let (mut min, mut max) = (None::<Expr>, None::<Expr>);
                         m.parse_nested_meta(|s| {

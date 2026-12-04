@@ -106,6 +106,8 @@ pub(crate) enum ConfigNode {
     Color,
     File,
     Folder,
+    Icon,
+    Image,
     ActionsListEditor,
 }
 
@@ -127,6 +129,8 @@ impl ConfigNode {
             Self::Color => "color",
             Self::File => "file",
             Self::Folder => "folder",
+            Self::Icon => "icon",
+            Self::Image => "image",
             Self::ActionsListEditor => "actions-list-editor",
         }
     }
@@ -182,8 +186,9 @@ pub(crate) struct InputUpdate {
 /// A widget type's `DataSchema` (JSON Schema), only the parts this crate writes.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct Schema {
-    #[serde(rename = "type")]
-    pub ty: SchemaType,
+    /// `None` accepts any type (an icon reference is a string or an object).
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub ty: Option<SchemaType>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minimum: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -195,7 +200,7 @@ pub(crate) struct Schema {
 impl Schema {
     pub(crate) fn of(ty: SchemaType) -> Self {
         Self {
-            ty,
+            ty: Some(ty),
             minimum: None,
             maximum: None,
             properties: BTreeMap::new(),

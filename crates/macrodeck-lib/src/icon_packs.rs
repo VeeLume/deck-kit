@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::capability::ui::UiResource;
 use crate::context::MdContextExt;
 use crate::md_protocol::wire::{ProtocolError, codes, content_hash};
 use crate::md_protocol::{MdClient, asset_kinds, host_ops};
@@ -189,6 +190,122 @@ fn load_packs(entries: &[Entry]) -> Result<Vec<Pack>, String> {
         .collect()
 }
 
+/// Where the manifest that declares the packs is: `MACRO_DECK_PLUGIN_BUNDLED_ICON_PACKS_ROOT`
+/// for a run that sets it, else the plugin's directory.
+fn packs_root() -> Option<PathBuf> {
+    std::env::var(ROOT_VAR)
+        .ok()
+        .filter(|r| !r.is_empty())
+        .map(PathBuf::from)
+        .or_else(crate::launch::plugin_dir)
+}
+
+/// The file of the plugin's own bundled icon pack `key`, as `manifest.json`
+/// `bundledIconPacks` declares it (relative to the manifest), if the manifest declares it
+/// and the file exists. Read the pack's pictures from there, for icons the plugin draws
+/// itself.
+pub fn bundled_icon_pack_path(key: &str) -> Option<PathBuf> {
+    bundled_icon_pack_path_in(&packs_root()?, key)
+}
+
+fn bundled_icon_pack_path_in(root: &Path, key: &str) -> Option<PathBuf> {
+    let entries = read_entries(root).ok()?;
+    let entry = entries.into_iter().find(|e| e.key == key)?;
+    entry.full_path.is_file().then_some(entry.full_path)
+}
+
+// ---- reading the library: `get-icon-resource`, `get-icon` ----------------------------
+
+/// `GetIconResourceArguments`.
+#[derive(Serialize)]
+struct GetIconResourceArguments<'a> {
+    key: &'a str,
+    name: &'a str,
+}
+
+/// `GetIconArguments`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GetIconArguments<'a> {
+    icon_id: &'a str,
+}
+
+/// The handle of a lookup, `None` for "no such icon" (`not_found`).
+fn handle_of(
+    reply: Result<serde_json::Value, ProtocolError>,
+    not_found: &str,
+) -> Result<Option<UiResource>, ProtocolError> {
+    match reply {
+        Ok(data) => serde_json::from_value(data).map(Some).map_err(|e| {
+            ProtocolError::new(
+                codes::INVALID_PAYLOAD,
+                &format!("not a UI resource handle: {e}"),
+            )
+        }),
+        Err(e) if e.code == not_found => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+impl MdClient {
+    /// A UI resource handle for the icon `name` of the plugin's own bundled pack `key`
+    /// (`icon-packs/get-icon-resource`): show it with `UiNode::image`, no upload and no
+    /// quota. `None` when the pack or icon is unknown (`PLUGIN_ICON_NOT_FOUND`). Blocks.
+    ///
+    /// [`UiResource::icon_id`] reads the icon's id in Macro Deck's library from it: what an
+    /// [`icon`](crate::Param::icon) parameter holds when the user picked that icon.
+    pub fn plugin_icon_resource(
+        &self,
+        key: &str,
+        name: &str,
+    ) -> Result<Option<UiResource>, ProtocolError> {
+        let args = GetIconResourceArguments { key, name };
+        let reply = self.invoke_op(host_ops::ICON_PACKS_GET_ICON_RESOURCE, Some(args));
+        handle_of(reply, codes::PLUGIN_ICON_NOT_FOUND)
+    }
+
+    /// A UI resource handle for any installed icon, by its id in Macro Deck's library
+    /// (`icon-packs/get-icon`), such as the `reference` of an `icon-pack`
+    /// [`IconRef`](crate::IconRef). `None` when no installed pack holds it
+    /// (`ICON_NOT_FOUND`). Blocks.
+    pub fn icon_resource(&self, icon_id: &str) -> Result<Option<UiResource>, ProtocolError> {
+        let args = GetIconArguments { icon_id };
+        let reply = self.invoke_op(host_ops::ICON_PACKS_GET_ICON, Some(args));
+        handle_of(reply, codes::ICON_NOT_FOUND)
+    }
+}
+
+const ICON_RESOURCE_PREFIX: &str = "app.macro-deck.plugin-icon.";
+
+impl UiResource {
+    /// The id in Macro Deck's icon library of the icon behind a handle from
+    /// [`MdClient::plugin_icon_resource`] or [`MdClient::icon_resource`]; `None` for any
+    /// other resource.
+    ///
+    /// The host builds these resource ids as `app.macro-deck.plugin-icon.<id>`, with `.a`
+    /// for an icon that has appearances (`PluginIconReferences.ResourceId`). The protocol
+    /// documents the id as opaque, so this reads the host's current format: it can change
+    /// with a Macro Deck version.
+    ///
+    /// With it a plugin maps a picked `icon-pack` reference back to an icon of its own pack
+    /// (ask once per name, keep the map) and reads the pixels from its pack file.
+    pub fn icon_id(&self) -> Option<&str> {
+        let rest = self.resource_id.strip_prefix(ICON_RESOURCE_PREFIX)?;
+        let id = rest.strip_suffix(".a").unwrap_or(rest);
+        is_guid(id).then_some(id)
+    }
+}
+
+/// `8-4-4-4-12` hex digits.
+fn is_guid(s: &str) -> bool {
+    let groups: Vec<&str> = s.split('-').collect();
+    groups.len() == 5
+        && groups
+            .iter()
+            .zip([8, 4, 4, 4, 12])
+            .all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// What one sync talks to: the host, or a fake in tests.
 trait SyncHost {
     fn sync_bundled(&self, packs: &[Pack]) -> Result<SyncResult, ProtocolError>;
@@ -297,12 +414,7 @@ impl BundledIconPacks {
         if mode == SyncMode::Off {
             return None;
         }
-        let root = std::env::var(ROOT_VAR)
-            .ok()
-            .filter(|r| !r.is_empty())
-            .map(PathBuf::from)
-            .or_else(crate::launch::plugin_dir);
-        let Some(root) = root else {
+        let Some(root) = packs_root() else {
             tracing::warn!(
                 "bundled icon packs not synced: no manifest.json next to the executable or up to \
                  two folders above it, and {ROOT_VAR} is not set"
@@ -421,6 +533,41 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
+    fn reads_the_icon_id_of_a_handle() {
+        let handle = |id: &str| UiResource {
+            resource_id: id.into(),
+            content_hash: "sha256:00".into(),
+            media_type: "image/png".into(),
+            byte_length: 1,
+        };
+        let guid = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let plain = handle(&format!("app.macro-deck.plugin-icon.{guid}"));
+        assert_eq!(plain.icon_id(), Some(guid));
+        let aware = handle(&format!("app.macro-deck.plugin-icon.{guid}.a"));
+        assert_eq!(aware.icon_id(), Some(guid));
+        for other in ["ui-resource.x", "app.macro-deck.plugin-icon.nope", ""] {
+            assert_eq!(handle(other).icon_id(), None, "{other}");
+        }
+        assert!(
+            handle_of(
+                Err(ProtocolError::new(codes::ICON_NOT_FOUND, "x")),
+                codes::ICON_NOT_FOUND
+            )
+            .unwrap()
+            .is_none()
+        );
+        let got = handle_of(
+            Ok(
+                serde_json::json!({"resourceId": plain.resource_id, "contentHash": "sha256:00",
+                                  "mediaType": "image/png", "byteLength": 1}),
+            ),
+            codes::ICON_NOT_FOUND,
+        )
+        .unwrap();
+        assert_eq!(got, Some(plain));
+    }
+
+    #[test]
     fn mode_is_sync_or_watch_or_off() {
         assert_eq!(SyncMode::parse(Some("sync")), SyncMode::Sync);
         assert_eq!(SyncMode::parse(Some(" Watch ")), SyncMode::Watch);
@@ -470,6 +617,11 @@ mod tests {
         .unwrap();
         let entries = read_entries(&dir).unwrap();
         assert_eq!(entries.len(), 1);
+        assert_eq!(
+            bundled_icon_pack_path_in(&dir, "a"),
+            Some(dir.join("icon-packs").join("a.macroDeckIconPack"))
+        );
+        assert_eq!(bundled_icon_pack_path_in(&dir, "b"), None, "not declared");
         assert_eq!(entries[0].key, "a");
         let packs = load_packs(&entries).unwrap();
         assert_eq!(packs[0].bytes, b"zip a");

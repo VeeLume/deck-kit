@@ -36,8 +36,8 @@ pub use deck_input as input;
 // Public surface (root-level re-exports)
 pub use crate::capability::actions::{
     Action, ActionDefinition, ActionError, ActionParams, ActionResult, ActionStatic, CancelToken,
-    CatalogItemKind, ExecuteRequest, IconContent, IconSnapshot, Interactions, OptionsRequest,
-    OptionsResult, Param, ParamType, RiskCategory, StateDef, StateSnapshot,
+    CatalogItemKind, ExecuteRequest, IconContent, IconRef, IconSnapshot, Interactions,
+    OptionsRequest, OptionsResult, Param, ParamType, RiskCategory, StateDef, StateSnapshot,
 };
 pub use crate::capability::devices::{
     Device, DeviceIcon, DeviceInteraction, DevicePresence, DeviceProvider, DeviceRegistration,
@@ -71,7 +71,8 @@ pub use crate::capability::widget_types::{
 pub use crate::context::{Context, Extensions, MdContextExt};
 pub use crate::hooks::{AppHooks, HookEvent, HookFn};
 pub use crate::host_log::{HostLogLayer, host_log_layer, init, init_with};
-pub use crate::launch::{LaunchConfig, Mode, run_plugin};
+pub use crate::icon_packs::bundled_icon_pack_path;
+pub use crate::launch::{LaunchConfig, Mode, plugin_dir, run_plugin};
 pub use crate::md_protocol::MdClient;
 pub use crate::plugin::Plugin;
 pub use deck_core::{
@@ -82,8 +83,8 @@ pub use deck_core::{
 pub mod prelude {
     pub use crate::capability::actions::{
         Action, ActionDefinition, ActionError, ActionParams, ActionResult, ActionStatic,
-        CancelToken, CatalogItemKind, ExecuteRequest, IconContent, IconSnapshot, OptionsRequest,
-        OptionsResult, Param, RiskCategory, StateDef, StateSnapshot,
+        CancelToken, CatalogItemKind, ExecuteRequest, IconContent, IconRef, IconSnapshot,
+        OptionsRequest, OptionsResult, Param, RiskCategory, StateDef, StateSnapshot,
     };
     pub use crate::capability::devices::{
         Device, DeviceIcon, DeviceInteraction, DevicePresence, DeviceProvider, DeviceSession,

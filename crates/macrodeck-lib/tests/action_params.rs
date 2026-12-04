@@ -82,3 +82,19 @@ fn editors_and_options_reach_the_wire() {
 
     assert_eq!(p[5]["type"], "Number");
 }
+
+#[derive(ActionSettings, ActionParams)]
+#[allow(dead_code)]
+struct FaceSettings {
+    #[param(icon, label = "Icon")]
+    icon: String,
+    #[param(image)]
+    picture: String,
+}
+
+#[test]
+fn icon_and_image_editors() {
+    let p: Vec<Value> = FaceSettings::params().iter().map(wire).collect();
+    assert_eq!(p[0]["type"], "Icon");
+    assert_eq!(p[1]["type"], "Image");
+}

@@ -79,6 +79,8 @@ pub(crate) mod host_ops {
     pub(crate) const DEVICES_KEY_IMAGE: HostOp = op("devices", "key-image");
     pub(crate) const DEVICES_CLOSE: HostOp = op("devices", "close");
     pub(crate) const ICON_PACKS_SYNC_BUNDLED: HostOp = op("icon-packs", "sync-bundled");
+    pub(crate) const ICON_PACKS_GET_ICON_RESOURCE: HostOp = op("icon-packs", "get-icon-resource");
+    pub(crate) const ICON_PACKS_GET_ICON: HostOp = op("icon-packs", "get-icon");
 
     #[cfg(test)]
     pub(crate) const ALL: &[HostOp] = &[
@@ -117,6 +119,8 @@ pub(crate) mod host_ops {
         DEVICES_KEY_IMAGE,
         DEVICES_CLOSE,
         ICON_PACKS_SYNC_BUNDLED,
+        ICON_PACKS_GET_ICON_RESOURCE,
+        ICON_PACKS_GET_ICON,
     ];
 }
 

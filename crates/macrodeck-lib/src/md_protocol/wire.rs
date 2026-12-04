@@ -291,6 +291,8 @@ pub mod codes {
     pub const ASSET_TOO_LARGE: &str = "ASSET_TOO_LARGE";
     pub const PAYLOAD_TOO_LARGE: &str = "PAYLOAD_TOO_LARGE";
     pub const DUPLICATE_IDEMPOTENCY_KEY: &str = "DUPLICATE_IDEMPOTENCY_KEY";
+    pub const PLUGIN_ICON_NOT_FOUND: &str = "PLUGIN_ICON_NOT_FOUND";
+    pub const ICON_NOT_FOUND: &str = "ICON_NOT_FOUND";
 
     #[cfg(test)]
     pub(crate) const ALL: &[&str] = &[
@@ -306,6 +308,8 @@ pub mod codes {
         ASSET_TOO_LARGE,
         PAYLOAD_TOO_LARGE,
         DUPLICATE_IDEMPOTENCY_KEY,
+        PLUGIN_ICON_NOT_FOUND,
+        ICON_NOT_FOUND,
     ];
 }
 

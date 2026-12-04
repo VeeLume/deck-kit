@@ -300,7 +300,7 @@ impl ActionDefinition {
             local_id: local_id.to_string(),
             name: self.name.clone(),
             description: self.description.clone(),
-            parameters: self.params.clone(),
+            parameters: self.params.iter().map(Param::for_action_form).collect(),
             supports_dynamic_options: self.params.iter().any(Param::has_dynamic_options),
             provides_state: self.provides_state,
             provides_icon: self.provides_icon,
@@ -359,6 +359,8 @@ enum ParamKind {
     Color,
     File,
     Folder,
+    Icon,
+    Image,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -376,6 +378,22 @@ impl Param {
     /// A list filled through an `options` operation.
     pub(crate) fn has_dynamic_options(&self) -> bool {
         self.dynamic_options
+    }
+
+    /// The parameter as an action's form declares it: Macro Deck's action editor keeps an
+    /// icon as a bare id and does not translate a `plugin-icon` default, which it would show
+    /// as garbage, so that default is left out.
+    fn for_action_form(&self) -> Self {
+        let mut p = self.clone();
+        if p.ty == ParamKind::Icon
+            && p.default_value
+                .as_ref()
+                .and_then(IconRef::from_value)
+                .is_some_and(|i| i.is_plugin_icon())
+        {
+            p.default_value = None;
+        }
+        p
     }
 
     fn base(name: &str, ty: ParamKind, label: &str) -> Self {
@@ -465,6 +483,37 @@ impl Param {
     pub fn folder(name: &str, label: &str) -> Self {
         Self::base(name, ParamKind::Folder, label)
     }
+    /// An icon from Macro Deck's icon library, picked in its icon browser. Read the value
+    /// with [`IconRef::param`] (or `req.icon_param(..)`): an action form stores the icon's
+    /// id, a widget configuration form an `{type, reference}` reference.
+    pub fn icon(name: &str, label: &str) -> Self {
+        Self::base(name, ParamKind::Icon, label)
+    }
+    /// An image file, by path: the file editor in image mode (no preview).
+    pub fn image(name: &str, label: &str) -> Self {
+        Self::base(name, ParamKind::Image, label)
+    }
+    /// Preselect an icon of one of the plugin's own bundled icon packs (an
+    /// [`icon`](Self::icon) parameter): `key` as `manifest.json` `bundledIconPacks` names
+    /// it, `name` the icon's name in that pack.
+    ///
+    /// Macro Deck turns it into the matching icon-pack reference in a widget configuration
+    /// form (and any other UI tree). Its action editor does not, and keeps a bare icon id,
+    /// so an action's form leaves this default out: there an empty value means "the
+    /// plugin's default", which the plugin draws from its own pack.
+    pub fn default_plugin_icon(self, key: &str, name: &str) -> Self {
+        match IconRef::plugin_icon(key, name) {
+            Some(icon) => self.default_value(icon.to_value()),
+            None => {
+                tracing::warn!(
+                    key,
+                    name,
+                    "not a bundled icon pack key and icon name; no default"
+                );
+                self
+            }
+        }
+    }
     /// Let the user type to filter a (dynamic) choice by label.
     pub fn searchable(mut self) -> Self {
         self.searchable = true;
@@ -521,6 +570,8 @@ impl Param {
             ParamKind::Color => ConfigNode::Color,
             ParamKind::File => ConfigNode::File,
             ParamKind::Folder => ConfigNode::Folder,
+            ParamKind::Icon => ConfigNode::Icon,
+            ParamKind::Image => ConfigNode::Image,
         }
     }
 
@@ -562,6 +613,11 @@ impl Param {
                 ..Schema::of(SchemaType::Number)
             },
             ParamKind::Boolean => Schema::of(SchemaType::Boolean),
+            // A bare icon id or an `{type, reference}` object.
+            ParamKind::Icon => Schema {
+                ty: None,
+                ..Schema::of(SchemaType::String)
+            },
             _ => Schema::of(SchemaType::String),
         }
     }
@@ -635,6 +691,10 @@ impl OptionsRequest {
     }
     pub fn str_param(&self, name: &str) -> Option<&str> {
         self.parameters.get(name).and_then(Value::as_str)
+    }
+    /// The icon an [`icon`](Param::icon) parameter holds.
+    pub fn icon_param(&self, name: &str) -> Option<IconRef> {
+        IconRef::param(&self.parameters, name)
     }
 }
 
@@ -735,6 +795,91 @@ impl StateSnapshot {
     }
 }
 
+/// An icon as Macro Deck names it: the provider that owns it (`ty`) and a reference only
+/// that provider reads (`UiIconReference`). What an [`icon`](Param::icon) parameter holds.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IconRef {
+    /// [`IconRef::ICON_PACK`], [`IconRef::PLUGIN_ICON`], or a provider this crate does
+    /// not know.
+    pub ty: String,
+    /// For `icon-pack`, the icon's id in Macro Deck's library.
+    pub reference: String,
+}
+
+impl IconRef {
+    /// An icon in Macro Deck's icon library, by id.
+    pub const ICON_PACK: &'static str = "icon-pack";
+    /// An icon of the plugin's own bundled pack, as `<key>/<name>`.
+    pub const PLUGIN_ICON: &'static str = "plugin-icon";
+
+    /// An icon of the library by its id.
+    pub fn icon_pack(id: impl Into<String>) -> Self {
+        Self {
+            ty: Self::ICON_PACK.into(),
+            reference: id.into(),
+        }
+    }
+
+    /// An icon of the plugin's own bundled pack `key` (lowercase letters, digits and inner
+    /// hyphens, at most 64 characters), named `name` (not blank, no `/`). `None` for
+    /// names Macro Deck would refuse.
+    pub fn plugin_icon(key: &str, name: &str) -> Option<Self> {
+        let key_ok = (1..=64).contains(&key.len())
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !key.starts_with('-')
+            && !key.ends_with('-');
+        (key_ok && !name.trim().is_empty() && !name.contains('/')).then(|| Self {
+            ty: Self::PLUGIN_ICON.into(),
+            reference: format!("{key}/{name}"),
+        })
+    }
+
+    pub fn is_icon_pack(&self) -> bool {
+        self.ty == Self::ICON_PACK
+    }
+
+    pub fn is_plugin_icon(&self) -> bool {
+        self.ty == Self::PLUGIN_ICON
+    }
+
+    /// The `(key, name)` of a `plugin-icon` reference.
+    pub fn plugin_icon_parts(&self) -> Option<(&str, &str)> {
+        self.is_plugin_icon()
+            .then(|| self.reference.split_once('/'))
+            .flatten()
+    }
+
+    /// Read a parameter's value: a bare string is an `icon-pack` id (what the action
+    /// editor stores), an object is `{type, reference}`. Empty or anything else is `None`.
+    pub fn from_value(value: &Value) -> Option<Self> {
+        match value {
+            Value::String(id) if !id.trim().is_empty() => Some(Self::icon_pack(id.trim())),
+            Value::Object(o) => {
+                let ty = o.get("type")?.as_str()?;
+                let reference = o.get("reference")?.as_str()?;
+                (!ty.is_empty() && !reference.is_empty()).then(|| Self {
+                    ty: ty.into(),
+                    reference: reference.into(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The icon parameter `name` of a parameter map (an action's parameters, a widget's
+    /// data).
+    pub fn param(parameters: &Map<String, Value>, name: &str) -> Option<Self> {
+        parameters.get(name).and_then(Self::from_value)
+    }
+
+    /// The `{type, reference}` object.
+    pub fn to_value(&self) -> Value {
+        serde_json::json!({ "type": self.ty, "reference": self.reference })
+    }
+}
+
 /// What a button's icon currently is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IconSnapshot {
@@ -752,6 +897,16 @@ pub enum IconSnapshot {
 }
 
 impl IconSnapshot {
+    /// Show an icon Macro Deck already has, such as the one an [`icon`](Param::icon)
+    /// parameter picked: `IconSnapshot::reference(&icon.reference, &icon)`.
+    pub fn reference(version: impl Into<String>, icon: &IconRef) -> Self {
+        Self::Reference {
+            version: version.into(),
+            ty: icon.ty.clone(),
+            reference: icon.reference.clone(),
+        }
+    }
+
     pub fn content(version: impl Into<String>, media_type: impl Into<String>) -> Self {
         Self::Content {
             version: version.into(),
@@ -804,6 +959,10 @@ impl ExecuteRequest {
     }
     pub fn str_param(&self, name: &str) -> Option<&str> {
         self.parameters.get(name).and_then(Value::as_str)
+    }
+    /// The icon an [`icon`](Param::icon) parameter holds.
+    pub fn icon_param(&self, name: &str) -> Option<IconRef> {
+        IconRef::param(&self.parameters, name)
     }
     pub fn f64_param(&self, name: &str) -> Option<f64> {
         self.parameters.get(name).and_then(Value::as_f64)
@@ -1004,6 +1163,77 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::time::Instant;
+
+    #[test]
+    fn icon_refs_read_both_shapes() {
+        assert_eq!(
+            IconRef::from_value(&json!("0f8fad5b-d9cb-469f-a165-70867728950e")),
+            Some(IconRef::icon_pack("0f8fad5b-d9cb-469f-a165-70867728950e")),
+            "a bare id is what the action editor stores"
+        );
+        let picked =
+            IconRef::from_value(&json!({"type": "icon-pack", "reference": "abc"})).unwrap();
+        assert!(picked.is_icon_pack());
+        for none in [
+            json!(""),
+            json!(null),
+            json!(3),
+            json!({"type": "icon-pack"}),
+        ] {
+            assert_eq!(IconRef::from_value(&none), None, "{none}");
+        }
+
+        let own = IconRef::plugin_icon("sck3", "power on").unwrap();
+        assert_eq!(
+            own.to_value(),
+            json!({"type": "plugin-icon", "reference": "sck3/power on"})
+        );
+        assert_eq!(own.plugin_icon_parts(), Some(("sck3", "power on")));
+        for (key, name) in [
+            ("SCK3", "a"),
+            ("-x", "a"),
+            ("x", ""),
+            ("x", "a/b"),
+            ("", "a"),
+        ] {
+            assert!(IconRef::plugin_icon(key, name).is_none(), "{key} {name}");
+        }
+
+        let params = json!({"icon": "id-1"});
+        let map = params.as_object().unwrap();
+        assert_eq!(
+            IconRef::param(map, "icon"),
+            Some(IconRef::icon_pack("id-1"))
+        );
+        assert_eq!(
+            IconSnapshot::reference("v", &IconRef::icon_pack("id-1")),
+            IconSnapshot::Reference {
+                version: "v".into(),
+                ty: "icon-pack".into(),
+                reference: "id-1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn an_action_form_leaves_a_plugin_icon_default_out() {
+        let def = ActionDefinition::new("Show")
+            .param(Param::icon("icon", "Icon").default_plugin_icon("sck3", "power"))
+            .param(Param::icon("other", "Other").default_value("id-1"))
+            .param(Param::image("picture", "Picture"));
+        let d = serde_json::to_value(def.descriptor("show")).unwrap();
+        let params = d["parameters"].as_array().unwrap();
+        assert_eq!(params[0]["type"], "Icon");
+        assert!(params[0].get("defaultValue").is_none());
+        assert_eq!(params[1]["defaultValue"], "id-1", "a library id stays");
+        assert_eq!(params[2]["type"], "Image");
+        // The widget configuration form keeps it: Macro Deck translates it there.
+        let p = Param::icon("icon", "Icon").default_plugin_icon("sck3", "power");
+        assert_eq!(p.default().unwrap()["type"], "plugin-icon");
+        assert_eq!(p.config_node().as_str(), "icon");
+        let schema = serde_json::to_value(p.schema()).unwrap();
+        assert!(schema.get("type").is_none(), "string or object");
+    }
 
     #[test]
     fn cancel_wakes_wait_early() {
