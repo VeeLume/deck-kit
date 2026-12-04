@@ -20,6 +20,10 @@ pub(crate) enum RuntimeMsg {
         api: String,
         data: Value,
     },
+    /// The development sync of bundled icon packs is through for this connection.
+    IconPacksReady {
+        changed: bool,
+    },
     Exit,
 }
 

@@ -293,6 +293,7 @@ pub mod codes {
     pub const DUPLICATE_IDEMPOTENCY_KEY: &str = "DUPLICATE_IDEMPOTENCY_KEY";
     pub const PLUGIN_ICON_NOT_FOUND: &str = "PLUGIN_ICON_NOT_FOUND";
     pub const ICON_NOT_FOUND: &str = "ICON_NOT_FOUND";
+    pub const RATE_LIMITED: &str = "RATE_LIMITED";
 
     #[cfg(test)]
     pub(crate) const ALL: &[&str] = &[
@@ -310,6 +311,7 @@ pub mod codes {
         DUPLICATE_IDEMPOTENCY_KEY,
         PLUGIN_ICON_NOT_FOUND,
         ICON_NOT_FOUND,
+        RATE_LIMITED,
     ];
 }
 

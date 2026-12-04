@@ -4,7 +4,7 @@
 use std::thread;
 use std::time::Duration;
 
-use super::combo::{Action, InputCombo, MouseButton, ScrollDirection};
+use super::combo::{InputCombo, MouseButton, ScrollDirection};
 use super::key::Key;
 
 // ─── Error / Result ──────────────────────────────────────────────────────────

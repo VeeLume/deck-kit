@@ -29,6 +29,16 @@ pub enum HookEvent<'a> {
     /// `config`. The handler runs on the runtime thread, so hand the (blocking) reads to a
     /// thread of their own.
     ConfigChanged,
+    /// The plugin's bundled icon packs can be looked up for this connection
+    /// (`cx.md().plugin_icon_resource(..)`). Fired once after every `SessionOpened`: at once
+    /// for an installed plugin, whose packs came with its package, and in a development run
+    /// once the runtime's `icon-packs/sync-bundled` is through (`changed`: the host added,
+    /// replaced or removed a pack; a run with `watch` fires it again after each re-sync).
+    /// A sync that failed fires it too, with the reason logged, so lookups may still answer
+    /// `None`. Runs on the runtime thread: hand host calls to a thread of their own.
+    IconPacksReady {
+        changed: bool,
+    },
 
     // Runtime mirrors
     ActionNotify(&'a ErasedTopic),

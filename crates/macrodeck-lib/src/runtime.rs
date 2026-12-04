@@ -87,7 +87,7 @@ pub(crate) fn run(plugin: Plugin, cfg: LaunchConfig) -> anyhow::Result<()> {
     let icon = crate::launch::plugin_dir()
         .and_then(|dir| PluginIcon::from_manifest(&dir))
         .map(Arc::new);
-    let icon_packs = BundledIconPacks::from_env(&cx);
+    let icon_packs = BundledIconPacks::from_env(&cx, rt_tx.clone());
 
     // ---------- runtime thread ----------
     // The session starts only once hooks and actions are initialised, so the host can
@@ -191,9 +191,14 @@ fn dispatch_loop(
             }) => {
                 // The host takes the icon with each connection; the upload waits for its
                 // acknowledgements, so it gets a thread of its own.
-                if let Some(icon_packs) = &on_connect.icon_packs {
-                    icon_packs.request();
-                }
+                // With a development sync, its thread says when the packs are ready.
+                let packs_ready_now = match &on_connect.icon_packs {
+                    Some(icon_packs) => {
+                        icon_packs.request();
+                        false
+                    }
+                    None => true,
+                };
                 if let Some(icon) = &on_connect.icon {
                     let (icon, client) = (icon.clone(), cx.md().clone());
                     let spawned = std::thread::Builder::new()
@@ -206,7 +211,13 @@ fn dispatch_loop(
                 core.fire(&HookEvent::SessionOpened {
                     resumed,
                     negotiated_version,
-                })
+                });
+                if packs_ready_now {
+                    core.fire(&HookEvent::IconPacksReady { changed: false });
+                }
+            }
+            RuntimeMsg::IconPacksReady { changed } => {
+                core.fire(&HookEvent::IconPacksReady { changed })
             }
             RuntimeMsg::Session(SessionEvent::Lost) => core.fire(&HookEvent::SessionLost),
             RuntimeMsg::HostState { api, data } => {

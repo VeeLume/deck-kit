@@ -12,6 +12,7 @@
 mod assets;
 mod catalog;
 mod notifications;
+mod pacing;
 pub mod wire;
 
 #[cfg(test)]
@@ -28,7 +29,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wire::{
     Envelope, Frame, HostInvokePayload, Limits, PluginMessage, ProtocolError, ReasonPayload,
@@ -57,6 +58,8 @@ struct Inner {
     ui: UiHub,
     /// The widget types the plugin offers (the `widget-type-provider` kind).
     widget_types: WidgetTypeCatalog,
+    /// The plugin's copy of the host's callback rate limit.
+    pacer: pacing::Pacer,
 }
 
 /// Handle for plugin → host calls. Cheap to clone; survives reconnects.
@@ -126,7 +129,41 @@ impl MdClient {
         arguments: Option<Value>,
         timeout: Duration,
     ) -> Reply {
-        self.call(host_invoke(api, operation, arguments), timeout)
+        self.paced(api, operation, timeout, || {
+            host_invoke(api, operation, arguments.clone())
+        })
+    }
+
+    /// Send a `host.invoke` within the host's callback rate (see `pacing.rs`): wait for a
+    /// token, and send again on `RATE_LIMITED` while `timeout` lasts.
+    fn paced(
+        &self,
+        api: &str,
+        operation: &str,
+        timeout: Duration,
+        envelope: impl Fn() -> Envelope<PluginMessage>,
+    ) -> Reply {
+        const RETRY_PAUSE: Duration = Duration::from_millis(500);
+        let charged = pacing::is_charged(api, operation);
+        let deadline = Instant::now() + timeout;
+        loop {
+            if charged {
+                let wait = self.inner.pacer.reserve();
+                let left = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(wait.min(left));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.call(envelope(), left) {
+                Err(e)
+                    if e.code == codes::RATE_LIMITED && Instant::now() + RETRY_PAUSE < deadline =>
+                {
+                    tracing::debug!(api, operation, "host callback rate limited; sending again");
+                    self.inner.pacer.drain();
+                    std::thread::sleep(RETRY_PAUSE);
+                }
+                reply => return reply,
+            }
+        }
     }
 
     /// [`invoke`](Self::invoke) one of the host operations this crate calls, with typed
@@ -159,9 +196,11 @@ impl MdClient {
                 ),
             ));
         }
-        let mut env = host_invoke(api, operation, arguments);
-        env.idempotency_key = Some(key.to_string());
-        self.call(env, limits.default_request)
+        self.paced(api, operation, limits.default_request, || {
+            let mut env = host_invoke(api, operation, arguments.clone());
+            env.idempotency_key = Some(key.to_string());
+            env
+        })
     }
 
     /// Send a `host.invoke` and wait; on timeout, tell the host it may stop.

@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::bus::RuntimeMsg;
 use crate::capability::ui::UiResource;
 use crate::context::MdContextExt;
 use crate::md_protocol::wire::{ProtocolError, codes, content_hash};
@@ -409,7 +410,7 @@ pub(crate) struct BundledIconPacks {
 impl BundledIconPacks {
     /// Start the sync if the environment asks for it. `None` when it is off or there is
     /// no plugin directory to read.
-    pub(crate) fn from_env(cx: &Context) -> Option<Arc<Self>> {
+    pub(crate) fn from_env(cx: &Context, events: Sender<RuntimeMsg>) -> Option<Arc<Self>> {
         let mode = SyncMode::parse(std::env::var(MODE_VAR).ok().as_deref());
         if mode == SyncMode::Off {
             return None;
@@ -422,17 +423,22 @@ impl BundledIconPacks {
             return None;
         };
         let root = std::path::absolute(&root).unwrap_or(root);
-        Self::start(cx.clone(), root, mode)
+        Self::start(cx.clone(), root, mode, events)
     }
 
-    fn start(cx: Context, root: PathBuf, mode: SyncMode) -> Option<Arc<Self>> {
+    fn start(
+        cx: Context,
+        root: PathBuf,
+        mode: SyncMode,
+        events: Sender<RuntimeMsg>,
+    ) -> Option<Arc<Self>> {
         // One pending request is enough: a sync reads everything afresh.
         let (tx, rx) = bounded::<()>(1);
         let spawned = {
             let root = root.clone();
             std::thread::Builder::new()
                 .name("macrodeck-icon-packs".into())
-                .spawn(move || run(cx, root, rx))
+                .spawn(move || run(cx, root, rx, events))
         };
         if let Err(e) = spawned {
             tracing::warn!("no thread for the bundled icon pack sync: {e}");
@@ -457,24 +463,37 @@ impl BundledIconPacks {
     }
 }
 
-fn run(cx: Context, root: PathBuf, requests: Receiver<()>) {
+fn run(cx: Context, root: PathBuf, requests: Receiver<()>, events: Sender<RuntimeMsg>) {
     let unsupported = AtomicBool::new(false);
     while requests.recv().is_ok() {
-        if unsupported.load(Ordering::Relaxed) || !cx.md().is_connected() {
+        if !cx.md().is_connected() {
             continue;
         }
-        let packs = match read_entries(&root).and_then(|entries| load_packs(&entries)) {
-            Ok(packs) => packs,
-            Err(why) => {
-                tracing::warn!("bundled icon packs not synced: {why}");
-                continue;
-            }
-        };
-        match sync_once(cx.md(), &packs) {
-            Outcome::Synced { changed: true } => rebuild_open_views(&cx),
-            Outcome::Unsupported => unsupported.store(true, Ordering::Relaxed),
-            Outcome::Synced { changed: false } | Outcome::Failed => {}
+        let changed = !unsupported.load(Ordering::Relaxed) && sync(&cx, &root, &unsupported);
+        // Whatever happened, lookups need not wait any longer.
+        let _ = events.send(RuntimeMsg::IconPacksReady { changed });
+    }
+}
+
+/// One sync; whether the host's packs changed.
+fn sync(cx: &Context, root: &Path, unsupported: &AtomicBool) -> bool {
+    let packs = match read_entries(root).and_then(|entries| load_packs(&entries)) {
+        Ok(packs) => packs,
+        Err(why) => {
+            tracing::warn!("bundled icon packs not synced: {why}");
+            return false;
         }
+    };
+    match sync_once(cx.md(), &packs) {
+        Outcome::Synced { changed: true } => {
+            rebuild_open_views(cx);
+            true
+        }
+        Outcome::Unsupported => {
+            unsupported.store(true, Ordering::Relaxed);
+            false
+        }
+        Outcome::Synced { changed: false } | Outcome::Failed => false,
     }
 }
 

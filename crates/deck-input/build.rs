@@ -689,7 +689,6 @@ pub fn key_from_vk(vk: u32) -> Option<Key> {{
 
 #[cfg(test)]
 mod generated_roundtrip_tests {{
-    use super::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::{{MapVirtualKeyW, MAPVK_VSC_TO_VK}};
 
     #[test]
